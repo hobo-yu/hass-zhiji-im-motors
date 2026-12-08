@@ -102,7 +102,8 @@ class IMCloudClient:
         self.token = token
         self.account_id = account_id
         self.vin = vin
-        self.device_id = device_id or "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        # device_id 由配置条目提供；缺失时随机生成，避免多账号共用同一 ID 造成串号
+        self.device_id = device_id or _secrets.token_hex(16)
         self.session = requests.Session()
         # 行程/能耗聚合缓存（planet H5 通道，数据按天变化，无需每次轮询都全量拉）
         self._journey_cache: dict = {}
