@@ -8,8 +8,7 @@ Local development uses four-part versions `X.Y.Z.N` (e.g. `1.0.1.3`): the first 
 
 ### Added
 
-- **Air-conditioning airflow direction (swing mode).** The driver and passenger `climate` entities now expose `swing_mode` with eight options — face, foot, face+foot, foot+defrost, defrost, face+foot+defrost, face+defrost, auto — backed by `get/setWindDirection` in the `aircondition` domain. Both front zones share one air outlet (`position=0`), so changing either side updates the other.
-  The rear zone is read-only: `setWindDirection` returns `ret=1 other error` for `position=09` (measured 2026-12-08), so it does not register swing mode and only shows the current direction as a read-only `风向` attribute.
+- **Air-conditioning airflow direction (swing mode).** All three `climate` zones now expose `swing_mode`, backed by `get/setWindDirection` in the `aircondition` domain. The driver and passenger zones offer eight options — face, foot, face+foot, foot+defrost, defrost, face+foot+defrost, face+defrost, auto — and share one air outlet (`position=0`), so changing either side updates the other. The rear zone exposes only the three values the car actually accepts (`position=09`): face / foot / auto; `defrost` and the combined modes return `ret=1`.
 - **Volume control on the media card.** The media player now exposes `volume_level`, `volume_up` and `volume_down`, mapped to the head unit's 0–39 volume steps via `volumeChanged` (`{"method":"POST","volume":N}` — an absolute step number; the `value` field is ignored by the car). New attributes: `音量档位` (volume step) and `音量范围` (volume range).
 - **Source (music app) display.** `currentSongChanged.cpId` and `isLive` are parsed into a `source` attribute, plus `音源标识` (raw id) and `是否直播` (live flag). `app_name` is composed as "artist · source" so the built-in media control card shows the source on its second line.
   Mapping: `qq` → QQ Music, `wangyiyun` → NetEase Cloud Music, `ximalaya` → Ximalaya, `imusic` → IM Music, `bt_music` → Bluetooth, `local_music` → USB drive. Live streams are shown as `在线电台` (online radio).
@@ -20,7 +19,6 @@ Local development uses four-part versions `X.Y.Z.N` (e.g. `1.0.1.3`): the first 
 
 - Seat ventilation entities used the heated-seat icon. They now use `mdi:car-seat-cooler`; heating keeps `mdi:car-seat-heater`.
 - **Removed the "air-conditioning temperature sync" switch.** It used to be an HA-side emulation of the car's sync behaviour, but the owner confirmed sync is entirely controlled by the vehicle itself (neither the head unit nor the rear screen exposes a sync switch over this MQTT link), so the HA-side emulation was redundant and inaccurate. The switch entity and its follow-on set-temperature logic are gone; HA now sends a single command for the selected zone and leaves syncing entirely to the car.
-- **Rear air-conditioning airflow direction** is writable again, exposing only the three values the car actually accepts (`setWindDirection position=09`): face / foot / auto. `defrost` and the combined modes return `ret=1`. Previously it was wrongly registered as read-only.
 
 ### Internal
 
