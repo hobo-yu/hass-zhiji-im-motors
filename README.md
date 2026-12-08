@@ -1,121 +1,125 @@
-# 智己汽车 Home Assistant 集成 (zhiji_im)
+# IM Motors (智己汽车) for Home Assistant
 
-把智己（IM Motors）车辆接入 Home Assistant：车况传感器、空调/冰箱/座椅加热、车门锁、车窗、充电控制、位置追踪，全部走官方云端接口，可配 HA 原生卡片和自动化。
+English | [简体中文](README_zh.md)
 
-> **非官方集成**。与智己汽车（上汽集团）无关联，接口来自公开的官方 App 通信协议。使用风险自负，详见文末免责声明。
+Brings IM Motors (智己汽车, SAIC) vehicles into Home Assistant: status sensors, climate, fridge, seat heating, door locks, windows, charging and GPS tracking. Everything goes through the vendor's own cloud API, so the entities work with native dashboards and automations.
 
-实测车型：**智己 LS9（2025 款）**。同平台其它 LS 系列车型理论通用，但未逐一验证；若你的车型有字段缺失或控制失败，欢迎提 issue 附车型与现象。
+> **Unofficial integration.** Not affiliated with, endorsed by or supported by IM Motors or SAIC. It talks to the same API the official app uses. Use at your own risk — see the disclaimer below.
 
-## 功能
+Tested on **IM LS9 (2025)**. Other LS-series models on the same platform are expected to work but have not been verified individually. If a field is missing or a command fails on your car, open an issue with the model and what happened.
 
-| 平台             | 实体                         | 说明                                            |
-| -------------- | -------------------------- | --------------------------------------------- |
-| climate        | 空调                         | 开关、设温 16–30 °C、极速制冷 / 极速加热                    |
-| climate        | 冰箱                         | HA 无冰箱设备类，用温控卡片承载：-20–50 °C、COOL / OFF（需车辆下电） |
-| lock           | 车门锁                        | 上锁 / 解锁，状态回读车端锁止状态                            |
-| switch         | 哨兵模式                       | 开启约 1 分钟生效，关闭约 8 秒                            |
-| switch         | 立即充电                       | 插枪后可执行；`is_on` 表示充电中                          |
-| switch         | 预约充电（慢充）                   | 时段由两个 time 实体写入车端                             |
-| switch         | 方向盘加热                      | 0 = 关，随车况同步                                   |
-| switch         | 冰箱                         | 需车辆下电（车端限制），状态随车况同步                           |
-| switch         | 远程上下电                      | 远程启动 / 停止动力系统                                 |
-| switch         | 车窗（全开/全关）                  | 任一车窗非 0 % 即为开启                                |
-| button         | 车窗通风、鸣笛闪灯                  | 单独的通风档位、寻车                                    |
-| number         | 充电限值                       | 40–100 %                                      |
-| number         | 冰箱工作时长                     | 1–48 小时                                       |
-| number         | 座椅加热 / 通风                  | 主驾、副驾、二排左/右（加热+通风），三排左/右（仅加热），0–3 档           |
-| time           | 预约充电开始 / 结束                | 写回车端预约时段                                      |
-| cover          | 天幕遮阳帘（前/后）                 | 闭环定位（需车机 MQTT 链路）                             |
-| cover          | 后备箱尾门                      | 云端控制；状态上报有延迟                                  |
-| media_player   | 车机音乐                       | 播放/暂停/切歌/进度，需车机 MQTT 链路                       |
-| device_tracker | 车辆位置                       | 标准 GPS tracker，可直接用于 zone / proximity / 地图卡片  |
-| sensor         | 电量、续航、车内外温度、总里程、在线状态、使用模式等 | 60 s 轮询车况                                     |
-| sensor         | 充电状态、充电功率、电池电压/电流、预计剩余充电时间 | 充电相关                                          |
-| sensor         | 胎压 ×4、胎温 ×4、车窗开度 ×4        | 慢速通道缺数据时保留实时通道最后值                             |
-| binary_sensor  | 四车门、机舱盖、后备箱、充电口盖、V2L 放电    | 开 / 关两态                                       |
-| service        | `zhiji_im.send_command`    | 高级用法：直接下发任意控车指令                               |
+**Requires** Home Assistant 2026.4 or newer. From 2026.11, HACS ships bundled with Home Assistant as the Marketplace.
 
-## 安装
+## Features
 
-### 方式一：Marketplace / HACS（推荐）
+| Platform | Entity | Notes |
+| --- | --- | --- |
+| climate | Air conditioning | On/off, 16–30 °C target, max cooling / max heating |
+| climate | Fridge (climate card) | Home Assistant has no fridge device class, so it is exposed as a thermostat: -20–50 °C, COOL / OFF. Requires the car to be powered off |
+| lock | Door lock | Lock / unlock, state read back from the car |
+| switch | Sentry mode | Takes effect in about a minute when enabled, about 8 s when disabled |
+| switch | Charge now | Available once the cable is plugged in; `is_on` means charging |
+| switch | Scheduled charging | Time window is written to the car by the two time entities |
+| switch | Steering wheel heating | 0 = off, synced from vehicle status |
+| switch | Fridge (switch) | Requires the car to be powered off; state synced from vehicle status |
+| switch | Remote power | Start / stop the powertrain remotely |
+| switch | Windows (all open / all closed) | On when any window is above 0 % |
+| button | Window vent, horn and lights | Separate vent position, and find-my-car |
+| number | Charge limit | 40–100 % |
+| number | Fridge runtime | 1–48 hours |
+| number | Seat heating / ventilation | Driver, passenger, second row left/right (heat + vent), third row left/right (heat only), 0–3 |
+| time | Scheduled charging start / end | Written back to the car |
+| cover | Sunshade, front / rear | Position feedback, requires the head unit MQTT link |
+| cover | Tailgate | Cloud control; state reporting is delayed |
+| media_player | Head unit media | Play / pause / next / previous / seek, requires the head unit MQTT link |
+| device_tracker | Vehicle location | Standard GPS tracker, usable in zone / proximity / map cards |
+| sensor | Battery, range, interior and exterior temperature, odometer, online state, usage mode and more | Polled every 60 s |
+| sensor | Charging state, charging power, pack voltage / current, time to full | Charging related |
+| sensor | Tyre pressure ×4, tyre temperature ×4, window position ×4 | Last real-time value is kept when the slow channel has no data |
+| binary_sensor | Four doors, bonnet, tailgate, charge port flap, V2L output | Open / closed |
+| service | `zhiji_im.send_command` | Advanced: send any vehicle command directly |
 
-**Home Assistant 2026.11 及以上**（HACS 已内置为 Marketplace）：
+## Installation
 
-1. 设置 → **Marketplace**（首次使用会要求先连接 GitHub 账号）
-2. 右上角 **Add from link**，填 `https://github.com/hobo-yu/hass-zhiji-im-motors`，类型选 **Integration**，添加
-3. 进入该条目点安装。装完会直接打开集成配置页，不用重启；之后更新版本需要重启一次
+### Option 1: Marketplace / HACS (recommended)
 
-**Home Assistant 2026.10 及以下**（独立 HACS）：
+**Home Assistant 2026.11 and newer** (HACS is bundled as the Marketplace):
 
-1. HACS → 右上角菜单 → **自定义存储库**，填同一个地址，类型选 **Integration**
-2. 搜索「智己汽车」安装，重启 Home Assistant
+1. Settings → **Marketplace**. The first visit asks you to connect a GitHub account.
+2. Top right → **Add from link**, paste `https://github.com/hobo-yu/hass-zhiji-im-motors`, choose type **Integration**, then add it.
+3. Open the entry and install. Restart Home Assistant if prompted, then go to Settings → Devices & services → Add integration.
 
-### 方式二：手动
+**Home Assistant 2026.10 and older** (standalone HACS):
 
-把 `custom_components/zhiji_im/` 整个目录拷到 HA 的 `config/custom_components/` 下，重启 HA。
+1. HACS → menu in the top right → **Custom repositories**, paste the same URL, category **Integration**.
+2. Search for "智己汽车", install, then restart Home Assistant.
 
-## 添加集成
+### Option 2: Manual
 
-设置 → 设备与服务 → 添加集成 → 搜索「智己汽车」，然后三选一：
+Copy the whole `custom_components/zhiji_im/` directory into `config/custom_components/` on your Home Assistant instance and restart.
 
-| 方式                    | 说明                                                          |
-| --------------------- | ----------------------------------------------------------- |
-| **在智己汽车 App 内扫码**（推荐） | HA 生成二维码，用智己 App 扫码并在 App 内确认。注册为独立设备会话，**不会影响手机 App 登录状态** |
-| 手机号 + 短信验证码           | 最省事，但**会把手机 App 顶下线**，之后需要在 App 里重新登录                       |
-| 手动粘贴 Token            | 自行获取 accessToken 后粘贴，需要同时填 VIN                              |
+## Adding the integration
 
-登录成功后，集成会列出该账号下全部车辆，可多选（一个条目管理多辆车，每辆车是独立设备）。
+Settings → Devices & services → Add integration → search for "智己汽车", then pick one of three ways to authenticate:
 
-### 三条重要提示
+| Method | Notes |
+| --- | --- |
+| **Scan a QR code in the IM Motors app** (recommended) | Home Assistant shows a QR code, you scan it with the IM Motors app and confirm there. It registers as a separate device session and **does not sign you out of the phone app** |
+| Phone number + SMS code | Simplest, but **it signs the phone app out**; you have to log in again afterwards |
+| Paste an access token | Paste a token you obtained yourself, together with the VIN |
 
-- **不要在智己汽车 App 的「智能设备（手表）」列表里删除 `HomeAssistant` 设备**。它是本集成用于自动续期的绑定设备，删掉之后 token 到期就无法自动续期，集成会提示「重新认证」。遇到提示时在 **设置 → 系统 → 修复** 里重走一次重新认证即可恢复，不需要删除配置条目。
-- 扫码后 App 里显示的设备名：首次添加是 `HomeAssistant`；**重新认证时是 `HA-TmpBind`**（临时设备），这是正常的——验证通过后集成会自动删掉临时设备，再把原来的 `HomeAssistant` 绑回去。万一流程中断留下 `HA-TmpBind`，集成在下次启动时会自动清理。
-- Token 由集成自动续期，无需手动维护。只有当你在 App 里删除了绑定设备，或长时间离线导致绑定失效时，才需要重新认证。
+After signing in, the integration lists every vehicle on the account. You can select more than one — a single config entry manages several cars, each as its own device.
 
-## 车况刷新
+### Three things to know
 
-- 默认 60 s 轮询（可在选项里调整）。
-- 充电中、车辆启动、行驶中会自动连上官方实时推送通道，车况秒级刷新；熄火且未充电时自动断开，只保留轮询，以降低流量和云端压力。
-- 控车指令结果也会经推送通道回传，不必等下一次轮询。
+- **Do not delete the `HomeAssistant` device from the "Smart devices (watch)" list in the IM Motors app.** It is the binding this integration uses to renew its token. Once it is gone, the token cannot be renewed and Home Assistant raises a "reauthentication required" repair. To recover, run the reauthentication from **Settings → System → Repairs**; you do not need to delete the config entry.
+- The device name shown in the app after scanning: `HomeAssistant` on first setup, and `HA-TmpBind` during **reauthentication**. The temporary device is expected — once verification succeeds the integration removes it and binds `HomeAssistant` again. If a flow is interrupted and `HA-TmpBind` is left behind, it is cleaned up on the next start.
+- The token renews itself; there is nothing to maintain. Reauthentication is only needed if you removed the bound device in the app, or the binding expired after a long time offline.
 
-## 可选：车机 MQTT 直连
+## Data refresh
 
-车辆与 HA 在同一局域网时，可填车机 IP（如 `192.168.1.50`；车机热点下为 `192.168.100.1`），此时 MQTT 成为主链路（毫秒级），云端自动作为备份。填写后遮阳帘、车机音乐等实体才可用；留空则只用云端。
+- Status is polled every 60 s by default (adjustable in the options).
+- While charging, with the car on, or while driving, the integration subscribes to the vendor's real-time push channel and updates within seconds. It disconnects when the car is off and not charging, leaving only polling, to keep traffic and cloud load low.
+- Command results come back over the same push channel, so there is no need to wait for the next poll.
 
-## 可选：桥接 ESPHome 设备
+## Optional: head unit MQTT link
 
-选项流程里可以把 ESPHome 设备（例如自己做的充电口小门控制板）的实体桥接成本集成的子实体，支持挑实体、改显示名。纯 HA 侧的代理，不影响设备本身的自动化。
+When the car and Home Assistant are on the same network, enter the head unit IP (for example `192.168.1.50`; on the car's own hotspot it is `192.168.100.1`). MQTT then becomes the primary link with millisecond latency and the cloud is used as a fallback. The sunshade and media player entities only become available once this is filled in; leave it empty to use the cloud only.
 
-## 服务
+## Optional: bridge ESPHome devices
 
-`zhiji_im.send_command`：直接下发控车指令，参数见开发者工具 → 服务里的说明。
+The options flow can bridge entities from an ESPHome device (for example a DIY charge port flap controller) into this integration as child entities, with entity picking and display name overrides. It is a Home Assistant side proxy and does not touch the device's own automations.
 
-## 已知限制
+## Services
 
-- 冰箱远程控制需要**车辆下电**，车辆启动中车端会直接拒绝。
-- 锁车时若驾驶位有人，车端安全策略会拒绝，无法绕过。
-- 后备箱、充电口盖等状态由 TBox 上报，存在秒级到十几秒的延迟。
-- 车辆深度休眠时指令会排队或延迟执行，集成会先唤醒 TBox 再下发。
+`zhiji_im.send_command` sends a vehicle command directly. See Developer tools → Services for the parameters.
 
-## 常见问题
+## Known limitations
 
-**实体突然全部「不可用」？**  
-多半是 token 失效。去 设置 → 系统 → 修复 看是否有「身份验证已过期」，点进去重新认证即可，实体和历史数据都会保留。
+- Fridge control requires the **car to be powered off**; the vehicle rejects it while running.
+- Locking is rejected by the car's safety policy when someone is sitting in the driver's seat. There is no way around it.
+- Tailgate and charge port flap states are reported by the TBox and arrive seconds to tens of seconds late.
+- Commands are queued or delayed while the car is in deep sleep; the integration wakes the TBox first.
 
-**重新认证后设备列表里多了一条 `HA-TmpBind`？**  
-说明上次流程中途断了。集成下次启动会自动清理，也可以在 App 里手动删掉它——但**不要删 `HomeAssistant` 那条**。
+## FAQ
 
-**多辆车怎么用？**  
-添加条目时多选即可，同一个条目下每辆车是独立设备；MQTT 主机对所有车共用一个（通常留空走云端更稳妥）。
+**All entities suddenly unavailable?**
+Almost always an expired token. Check Settings → System → Repairs for an authentication issue and reauthenticate there. Entities and history are kept.
 
-## 隐私
+**An extra `HA-TmpBind` device showed up after reauthenticating?**
+The previous flow was interrupted. It is removed on the next start, or you can delete it in the app — but **do not delete the `HomeAssistant` one**.
 
-- Token 与账号信息只保存在你自己的 Home Assistant 配置里（`.storage/core.config_entries`），不会上传到任何第三方服务器。
-- 所有请求直连智己官方域名，与官方 App 一致；集成作者不收集任何数据。
+**How do I use several cars?**
+Select them all when adding the entry; each car becomes its own device. The MQTT host is shared by all cars (usually leaving it empty and using the cloud is the safer choice).
 
-## 免责声明
+## Privacy
 
-本项目仅供学习与研究，与智己汽车及上汽集团无关，未获其授权或认可。使用本集成可能违反服务条款，或因官方接口变更而失效。请自行评估风险，因使用造成的任何后果由使用者承担。车辆控制涉及安全，请勿在无人看管或不安全的环境下远程操作。
+- The token and account details are stored only in your own Home Assistant configuration (`.storage/core.config_entries`) and are never uploaded anywhere else.
+- Every request goes directly to the vendor's own domains, exactly like the official app. The author collects no data.
+
+## Disclaimer
+
+This project is for learning and research. It is not affiliated with, authorised by or endorsed by IM Motors or SAIC. Using it may violate the terms of service, and it may stop working when the vendor changes its API. Assess the risk yourself; you are responsible for any consequences. Vehicle control is safety relevant — do not operate it remotely unattended or in unsafe situations.
 
 ## License
 
