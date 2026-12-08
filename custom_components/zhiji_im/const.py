@@ -103,6 +103,58 @@ SEAT_STATE_FIELD = {
     ("third_right", "heat"): "trSeatHeatLvl",
 }
 
+# ---- 座椅按摩（MQTT seat 域，2026-12-07 四座真车验证）----
+# 依赖：必须先开按摩（seatMassageSwitch）才能 set/get 模式与力度；关着时 get 返回 ret=1
+# 关闭推荐用 "0"（运行中发 off 偶发被忽略）
+MASSAGE_POS = {"driver": "0", "passenger": "1", "rear_left": "2", "rear_right": "3"}
+MASSAGE_SEATS = [
+    ("driver", "主驾"),
+    ("passenger", "副驾"),
+    ("rear_left", "二排左"),
+    ("rear_right", "二排右"),
+]
+# 模式中文名（部位决定可用模式子集）
+MASSAGE_MODES = {
+    "mode1": "美臀激活",
+    "mode2": "轻柔猫步",
+    "mode3": "波浪放松",
+    "mode4": "动态舒压",
+    "mode5": "全身舒展",
+    "mode6": "推拿唤醒",
+    "mode7": "敲揉舒压",
+    "mode8": "揉搓活血",
+    "mode9": "腰部古法",
+}
+# 部位表兜底（车机在线时以 getAIOSSeatMassageBodyList 拉到的为准）
+# 四座差异：副驾/二排左是简化按摩（部位不同名且无模式）；二排右臀部少 mode4
+MASSAGE_BODIES_DEFAULT = {
+    "driver": [
+        {"value": "shoulderandwaistandlowerbody", "name": "全身", "modes": []},
+        {"value": "shoulderandwaist", "name": "背部", "modes": ["mode5", "mode6", "mode7", "mode8", "mode9"]},
+        {"value": "cushion", "name": "臀部", "modes": ["mode1", "mode2", "mode3", "mode4"]},
+    ],
+    "passenger": [
+        {"value": "shoulderandwaist", "name": "全背", "modes": []},
+        {"value": "shoulder", "name": "上腰部", "modes": []},
+        {"value": "waist", "name": "下腰部", "modes": []},
+    ],
+    "rear_left": [
+        {"value": "shoulderandwaist", "name": "全背", "modes": []},
+        {"value": "shoulder", "name": "上腰部", "modes": []},
+        {"value": "waist", "name": "下腰部", "modes": []},
+    ],
+    "rear_right": [
+        {"value": "shoulderandwaistandlowerbody", "name": "全身", "modes": []},
+        {"value": "shoulderandwaist", "name": "背部", "modes": ["mode5", "mode6", "mode7", "mode8", "mode9"]},
+        {"value": "cushion", "name": "臀部", "modes": ["mode1", "mode2", "mode3"]},
+    ],
+}
+MASSAGE_STRENGTHS_DEFAULT = [
+    {"value": "low", "name": "低"},
+    {"value": "mid", "name": "中"},
+    {"value": "high", "name": "高"},
+]
+
 # 充电口盖远程开关（待实测验证后做成实体；value 格式未确认，三方 App 仅见 commandType）
 # CONTROL_OPEN_NORMAL_CHARGING_PORT / CONTROL_CLOSE_NORMAL_CHARGING_PORT
 # 官方模型配对：requestChargeCapOpenClose

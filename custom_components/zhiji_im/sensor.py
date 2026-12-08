@@ -80,6 +80,10 @@ async def async_setup_entry(hass, entry, async_add):
             OTASensor(vstore),
             OTAProgressSensor(vstore),
             NavigationSensor(vstore),
+            AccelSensor(vstore, "x"),
+            AccelSensor(vstore, "y"),
+            VehicleVolumeSensor(vstore),
+            LyricSensor(vstore),
         ]
         sensors += [
             BookingTimeSensor(vstore, "预约充电时段", start=True),
@@ -1280,3 +1284,206 @@ class NavigationSensor(Entity):
                 continue
             attrs[label_map.get(k, k)] = v
         return attrs
+
+
+class AccelSensor(SensorEntity):
+    """车机加速度（vehicleinfo 域，X=纵向 / Y=横向）。
+
+    数据源：车端主动推送 subscribeAccelerationValueWithX/Y（msg_type=3），
+    慢轮询用 getAccelerationValueWithX/Y 兜底。
+    注意：静止时读数不为 0（实测 X 0.109 / Y 0.03），存在零偏且疑似含重力分量，
+    只能看趋势与相对变化，不能当准确的加速度值用。
+    """
+
+    _attr_has_entity_name = True
+    _attr_native_unit_of_measurement = "m/s²"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, store: dict, axis: str):
+        self._store = store
+        self._link = store.get("link")
+        self._axis = axis
+        self._attr_name = "纵向加速度" if axis == "x" else "横向加速度"
+        self._attr_icon = "mdi:axis-x-arrow" if axis == "x" else "mdi:axis-y-arrow"
+        from homeassistant.helpers.device_registry import DeviceInfo
+
+        self._attr_unique_id = f"{store['vin']}_accel_{axis}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        if self._link:
+            self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._link and self._link.available)
+
+    @property
+    def native_value(self):
+        if not self._link:
+            return None
+        return self._link.accel.get(self._axis)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if not self._link:
+            return {}
+        return {
+            "说明": "车机实测读数，静止时存在零偏（未标定），仅供趋势参考",
+            "另一轴": self._link.accel.get("y" if self._axis == "x" else "x"),
+            "更新时间": self._link.accel.get("updated"),
+        }
+
+
+class VehicleVolumeSensor(SensorEntity):
+    """车机音量（volume 域 volumeChanged 查询）。"""
+
+    _attr_has_entity_name = True
+    _attr_name = "音量"
+    _attr_icon = "mdi:volume-high"
+
+    def __init__(self, store: dict):
+        self._store = store
+        self._link = store.get("link")
+        from homeassistant.helpers.device_registry import DeviceInfo
+
+        self._attr_unique_id = f"{store['vin']}_volume"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        if self._link:
+            self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._link and self._link.available)
+
+    @property
+    def native_value(self):
+        if not self._link:
+            return None
+        return self._link.volume.get("level")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if not self._link:
+            return {}
+        lo, hi = self._link.volume.get("min"), self._link.volume.get("max")
+        return {
+            "静音": self._link.volume.get("muted"),
+            "范围": f"{lo}~{hi}" if lo is not None and hi is not None else None,
+        }
+
+
+import re as _re
+
+_LRC_RE = _re.compile(r"\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+
+
+def _lrc_current(text: str, pos_ms) -> str | None:
+    """按播放进度取 LRC 当前行（取时间戳 <= pos 的最后一句）。"""
+    if not text:
+        return None
+    try:
+        pos = int(pos_ms or 0)
+    except (TypeError, ValueError):
+        pos = 0
+    best_ms = -1
+    best_txt = None
+    for line in text.splitlines():
+        stamps = list(_LRC_RE.finditer(line))
+        if not stamps:
+            continue
+        content = _LRC_RE.sub("", line).strip()
+        if not content:
+            continue
+        for m in stamps:
+            ms = int(m.group(1)) * 60000 + int(m.group(2)) * 1000
+            frac = m.group(3)
+            if frac:
+                ms += int(frac.ljust(3, "0")[:3])
+            if ms <= pos and ms >= best_ms:
+                best_ms, best_txt = ms, content
+    return best_txt
+
+
+class LyricSensor(SensorEntity):
+    """当前歌词行（music 域 currentSongLyric，LRC 格式）。
+
+    状态是随播放进度变化的当前行，完整 LRC 放在未记录的属性里，避免污染历史库。
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "当前歌词"
+    _attr_icon = "mdi:music-note"
+    _unrecorded_attributes = frozenset({"歌词全文"})
+
+    def __init__(self, store: dict):
+        self._store = store
+        self._link = store.get("link")
+        from homeassistant.helpers.device_registry import DeviceInfo
+
+        self._attr_unique_id = f"{store['vin']}_lyric"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        if self._link:
+            self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._link and self._link.available)
+
+    @property
+    def native_value(self):
+        if not self._link:
+            return None
+        return _lrc_current(self._link.lyric.get("text"), self._link.music.get("position_ms"))
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if not self._link:
+            return {}
+        return {"歌词全文": self._link.lyric.get("text")}

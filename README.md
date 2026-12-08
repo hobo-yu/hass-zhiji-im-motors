@@ -28,6 +28,11 @@ Tested on **IM LS9 (2025)**. Other LS-series models on the same platform are exp
 | number | Charge limit | 40–100 % |
 | number | Fridge runtime | 1–48 hours |
 | number | Seat heating / ventilation | Driver, passenger, second row left/right (heat + vent), third row left/right (heat only), 0–3 |
+| switch | Seat massage, per seat | Driver, passenger, second row left/right. Requires the head unit MQTT link; the massage must be switched on before area, mode or intensity can be set |
+| select | Seat massage area | Options follow the seat: full body / back / cushion on the driver and second-row-right seats, upper / lower waist on the passenger and second-row-left seats |
+| select | Seat massage mode | Depends on the selected area — back offers mode 5–9, cushion offers mode 1–4, the simplified seats have no modes |
+| select | Seat massage intensity | Low / medium / high |
+| switch | Heat stone massage, per seat | Independent of the massage switch, requires the head unit MQTT link |
 | time | Scheduled charging start / end | Written back to the car |
 | cover | Sunshade, front / rear | Position feedback, requires the head unit MQTT link |
 | cover | Tailgate | Cloud control; state reporting is delayed |
@@ -36,6 +41,10 @@ Tested on **IM LS9 (2025)**. Other LS-series models on the same platform are exp
 | sensor | Battery, range, interior and exterior temperature, odometer, online state, usage mode and more | Polled every 60 s |
 | sensor | Charging state, charging power, pack voltage / current, time to full | Charging related |
 | sensor | Tyre pressure ×4, tyre temperature ×4, window position ×4 | Last real-time value is kept when the slow channel has no data |
+| sensor | Longitudinal / lateral acceleration | Head unit MQTT push. The zero point is not calibrated, so use it for trends rather than absolute values |
+| sensor | Volume level | Head unit MQTT, 0–39 on the tested car |
+| sensor | Current lyric line | Head unit MQTT, follows playback position while a song is playing |
+| binary_sensor | Super eco mode | Head unit MQTT |
 | binary_sensor | Four doors, bonnet, tailgate, charge port flap, V2L output | Open / closed |
 | service | `zhiji_im.send_command` | Advanced: send any vehicle command directly |
 
@@ -100,6 +109,7 @@ The options flow can bridge entities from an ESPHome device (for example a DIY c
 - Locking is rejected by the car's safety policy when someone is sitting in the driver's seat. There is no way around it.
 - Tailgate and charge port flap states are reported by the TBox and arrive seconds to tens of seconds late.
 - Commands are queued or delayed while the car is in deep sleep; the integration wakes the TBox first.
+- Seat massage, heat stone, acceleration, volume, lyric line and super eco mode only work over the head unit MQTT link — the cloud API has no counterpart for them. When the car is not on the same network, those entities show as unavailable.
 
 ## FAQ
 

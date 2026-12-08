@@ -11,6 +11,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -36,6 +37,8 @@ async def async_setup_entry(hass, entry, async_add):
             DailySignPendingBinarySensor(vstore),
             OtaPendingBinarySensor(vstore),
         ]
+        if vstore.get("link"):
+            entities.append(SuperEcoBinarySensor(vstore))
         async_add(entities)
 
     for vstore in get_vehicle_stores(store):
@@ -257,3 +260,45 @@ class OtaPendingBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def available(self) -> bool:
         return bool(self._ota) and self.coordinator.last_update_success
+
+
+class SuperEcoBinarySensor(BinarySensorEntity):
+    """超级节能模式（vehicleinfo 域 carDeviceModeChanged → isSuperECO）。"""
+
+    _attr_has_entity_name = True
+    _attr_name = "超级节能"
+    _attr_icon = "mdi:leaf"
+
+    def __init__(self, store: dict):
+        self._store = store
+        self._link = store.get("link")
+        self._attr_unique_id = f"{store['vin']}_super_eco"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        if self._link:
+            self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._link and self._link.available)
+
+    @property
+    def is_on(self) -> bool | None:
+        if not self._link:
+            return None
+        return self._link.veh_mode.get("super_eco")

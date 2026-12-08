@@ -19,6 +19,7 @@ from .const import (
     AC_OFF,
     AC_ON,
     AC_SET_TEMP,
+    MASSAGE_POS,
     SEAT_BITMASK,
     SEAT_HEATING_CMD,
     SEAT_VENT_CMD,
@@ -47,7 +48,43 @@ CLOUD_SEAT = {
 CLOUD_SEAT_LEVEL = {"off": 0, "low": 1, "mid": 2, "high": 3}
 
 POLL_FAST = 10      # 空调轮询间隔（秒）
-POLL_SLOW = 30      # 座椅/遮阳帘/音乐
+POLL_SLOW = 30      # 座椅/遮阳帘/音乐/按摩/加速度
+
+_POS_SEAT = {v: k for k, v in MASSAGE_POS.items()}
+
+
+def _pick_num(payload: Any):
+    """从报文里挖第一个数值（车端同类数据字段名不统一，逐层兜）。"""
+    if isinstance(payload, dict):
+        for k in ("value", "accelerationValue", "accValue", "x", "y", "acc", "volume", "data"):
+            v = payload.get(k)
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                return float(v)
+            if isinstance(v, str):
+                try:
+                    return float(v)
+                except ValueError:
+                    pass
+            elif isinstance(v, dict):
+                r = _pick_num(v)
+                if r is not None:
+                    return r
+    return None
+
+
+def _truthy(v: Any) -> bool | None:
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return None
+    s = str(v).strip().lower()
+    if s in ("1", "on", "true", "open", "enabled"):
+        return True
+    if s in ("0", "off", "false", "close", "disabled"):
+        return False
+    return None
 
 
 class ImLink:
@@ -85,9 +122,23 @@ class ImLink:
             "rear": {"pct": None, "status": None},
         }
         self.navi: dict = {"status": None, "guide": None, "updated": None}
+        # ---- 座椅按摩（四座）：on=总开关，body=部位，mode=模式，strength=力度，stone=热石 ----
+        self.massage: dict[str, dict] = {
+            s: {"on": None, "body": None, "mode": None, "strength": None, "stone": None}
+            for s in MASSAGE_POS
+        }
+        # 运行时从车机拉到的部位/模式/力度表；拉不到时实体用 const 里的兜底表
+        self.massage_tables: dict[str, dict] = {}
+        # ---- 车机实时数据（vehicleinfo / volume / music 域）----
+        self.accel: dict = {"x": None, "y": None, "updated": None}
+        self.volume: dict = {"level": None, "muted": None, "min": None, "max": None, "updated": None}
+        self.veh_mode: dict = {"super_eco": None, "updated": None}
+        self.lyric: dict = {"text": None, "updated": None}
         self.last_via: str | None = None  # 最近一次控制链路 mqtt/cloud
         self._degraded_until = 0.0  # 指令失败后短期降级（车机睡眠时避免每条指令都等超时）
         self._last_probe = 0.0  # 上次地址探测时间
+        self._tables_loaded = False  # 按摩部位/模式表是否已从车机拉过
+        self._tables_loading = False  # 拉取中（多实体同时触发时去重）
 
         # 推送订阅
         for fn in (
@@ -104,6 +155,14 @@ class ImLink:
             "getACStatus",
             "getAUTOStatus",
             "getWindSize",
+            # 车机主动推送：加速度 / 音量 / 超级节能 / 歌词 / 按摩
+            "subscribeAccelerationValueWithX",
+            "subscribeAccelerationValueWithY",
+            "volumeChanged",
+            "carDeviceModeChanged",
+            "currentSongLyric",
+            "seatMassageSwitch",
+            "heatStoneMassage",
         ):
             self._client.add_listener(fn, self._make_push_handler(fn))
 
@@ -180,6 +239,10 @@ class ImLink:
 
     def _on_link_state(self, ok: bool) -> None:
         _LOGGER.info("IM MQTT 通道状态: %s", "在线" if ok else "离线（控制回落云端）")
+        if ok and not self._tables_loaded:
+            self._tables_loaded = True
+            # 回调可能在 MQTT 线程，用 add_job 调度到事件循环
+            self.hass.add_job(self.async_load_massage_tables)
         self._notify()
 
     # ---------- 推送处理 ----------
@@ -231,6 +294,43 @@ class ImLink:
             elif fn in ("getTemperature", "getACStatus", "getAUTOStatus", "getWindSize"):
                 self._apply_ac_query(fn, payload)
                 changed = True
+            elif fn in ("subscribeAccelerationValueWithX", "subscribeAccelerationValueWithY"):
+                v = _pick_num(payload)
+                if v is not None:
+                    self.accel["x" if fn.endswith("X") else "y"] = v
+                    self.accel["updated"] = time.time()
+                    changed = True
+            elif fn == "volumeChanged":
+                lv = payload.get("value", payload.get("volume"))
+                try:
+                    self.volume["level"] = int(float(lv))
+                    self.volume["updated"] = time.time()
+                    changed = True
+                except (TypeError, ValueError):
+                    pass
+                mute = payload.get("mute", payload.get("muted"))
+                if mute is not None:
+                    self.volume["muted"] = _truthy(mute)
+                    changed = True
+            elif fn == "carDeviceModeChanged":
+                if "isSuperECO" in payload:
+                    self.veh_mode["super_eco"] = _truthy(payload.get("isSuperECO"))
+                    self.veh_mode["updated"] = time.time()
+                    changed = True
+            elif fn == "currentSongLyric":
+                txt = payload.get("lyric") or payload.get("value")
+                if isinstance(txt, str):
+                    self.lyric["text"] = txt
+                    self.lyric["updated"] = time.time()
+                    changed = True
+            elif fn in ("seatMassageSwitch", "heatStoneMassage"):
+                seat = _POS_SEAT.get(str(payload.get("position", "")))
+                if seat:
+                    key = "on" if fn == "seatMassageSwitch" else "stone"
+                    val = _truthy(payload.get("value"))
+                    if val is not None:
+                        self.massage[seat][key] = val
+                        changed = True
         except Exception:  # noqa: BLE001
             _LOGGER.debug("IM 推送解析异常(%s)", fn, exc_info=True)
         if changed:
@@ -308,6 +408,9 @@ class ImLink:
                         self._apply_poll(data)
                         self._notify()
                     round_no += 1
+                    if not self.massage_tables:
+                        # 首次连上时 _on_link_state 可能早于注册完成，这里兜底重试
+                        await self.async_load_massage_tables()
                     if round_no % 6 == 0:  # 约 60s 一次慢轮询
                         slow = await self.hass.async_add_executor_job(self._poll_slow)
                         if slow:
@@ -414,6 +517,88 @@ class ImLink:
         r = c.request_sync("navigationStatus", "navigation", {"method": "get"}, timeout=1.0)
         if r and isinstance(r.get("data"), dict):
             out["navi"] = r["data"]
+        # 歌词（当前播放曲目）
+        r = c.request_sync("currentSongLyric", "music", {"method": "get"}, timeout=0.8)
+        if r and isinstance(r.get("data"), dict):
+            txt = r["data"].get("lyric") or r["data"].get("value")
+            if isinstance(txt, str):
+                out["lyric"] = txt
+        # 车机实时数据：X/Y 加速度、音量、超级节能
+        for fn, key in (("getAccelerationValueWithX", "acc_x"), ("getAccelerationValueWithY", "acc_y")):
+            r = c.request_sync(fn, "vehicleinfo", {"method": "get"}, timeout=0.8)
+            if r and isinstance(r.get("data"), dict):
+                v = _pick_num(r["data"])
+                if v is not None:
+                    out[key] = v
+        # 音量：车端只认大写 GET（小写报 method is not supported），返回 volume/min/max
+        r = c.request_sync("volumeChanged", "volume", {"method": "GET"}, timeout=0.8)
+        if r and isinstance(r.get("data"), dict):
+            d = r["data"]
+            lv = d.get("value", d.get("volume"))
+            try:
+                out["volume"] = int(float(lv))
+            except (TypeError, ValueError):
+                pass
+            if d.get("max") is not None:
+                out["vol_max"] = d["max"]
+            if d.get("min") is not None:
+                out["vol_min"] = d["min"]
+            if "mute" in d or "muted" in d:
+                out["muted"] = _truthy(d.get("mute", d.get("muted")))
+        r = c.request_sync("carDeviceModeChanged", "vehicleinfo", {"method": "GET"}, timeout=0.8)
+        if r and isinstance(r.get("data"), dict) and "isSuperECO" in r["data"]:
+            out["super_eco"] = _truthy(r["data"].get("isSuperECO"))
+        # 座椅按摩（四座）
+        out.update(self._poll_massage())
+        return out
+
+    def _poll_massage(self, only: str | None = None) -> dict:
+        """查按摩状态。only 指定单座时只查该座（控制后立即回读用）。"""
+        out: dict = {}
+        c = self._client
+        seats = {only: MASSAGE_POS[only]} if only in MASSAGE_POS else MASSAGE_POS
+        for seat, pos in seats.items():
+            try:
+                r = c.request_sync(
+                    "seatMassageSwitch", "seat", {"method": "GET", "position": pos},
+                    timeout=0.7, match={"position": pos},
+                )
+                if r and isinstance(r.get("data"), dict):
+                    on = _truthy(r["data"].get("value"))
+                    if on is not None:
+                        out[f"m_{seat}_on"] = on
+                r = c.request_sync(
+                    "heatStoneMassage", "seat", {"method": "GET", "position": pos},
+                    timeout=0.7, match={"position": pos},
+                )
+                if r and isinstance(r.get("data"), dict):
+                    st = _truthy(r["data"].get("value"))
+                    if st is not None:
+                        out[f"m_{seat}_stone"] = st
+                r = c.request_sync(
+                    "getSeatMassageBody", "seat", {"method": "get", "position": pos},
+                    timeout=0.7, match={"position": pos},
+                )
+                if r and isinstance(r.get("data"), dict):
+                    body = r["data"].get("value")
+                    if body:
+                        out[f"m_{seat}_body"] = str(body)
+                running = out.get(f"m_{seat}_on", self.massage[seat].get("on"))
+                if running:
+                    r = c.request_sync(
+                        "getSeatMassageMode", "seat", {"method": "get", "position": pos},
+                        timeout=0.7, match={"position": pos},
+                    )
+                    if r and isinstance(r.get("data"), dict) and r["data"].get("value"):
+                        out[f"m_{seat}_mode"] = str(r["data"]["value"])
+                    r = c.request_sync(
+                        "getSeatMassageStrength", "seat", {"method": "get", "position": pos},
+                        timeout=0.7, match={"position": pos},
+                    )
+                    if r and isinstance(r.get("data"), dict) and r["data"].get("value"):
+                        out[f"m_{seat}_strength"] = str(r["data"]["value"])
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("按摩状态查询异常(%s)", seat, exc_info=True)
         return out
 
     def _apply_slow(self, out: dict) -> None:
@@ -436,6 +621,42 @@ class ImLink:
         navi = out.get("navi")
         if isinstance(navi, dict) and navi.get("naviStatus"):
             self.navi["status"] = navi["naviStatus"]
+        # 按摩
+        for seat in MASSAGE_POS:
+            m = self.massage[seat]
+            for key, field in (
+                ("on", "on"), ("stone", "stone"),
+                ("body", "body"), ("mode", "mode"), ("strength", "strength"),
+            ):
+                k = f"m_{seat}_{key}"
+                if k in out and out[k] is not None:
+                    m[field] = out[k]
+            if out.get(f"m_{seat}_body") in ("off", "", "0"):
+                # 部位 off 即按摩未运行，模式/力度无意义（查询失败时为 None，不动缓存）
+                m["mode"] = None
+                m["strength"] = None
+        # 加速度 / 音量 / 超级节能 / 歌词
+        if out.get("acc_x") is not None:
+            self.accel["x"] = out["acc_x"]
+            self.accel["updated"] = time.time()
+        if out.get("acc_y") is not None:
+            self.accel["y"] = out["acc_y"]
+            self.accel["updated"] = time.time()
+        if out.get("volume") is not None:
+            self.volume["level"] = out["volume"]
+            self.volume["updated"] = time.time()
+        if out.get("vol_max") is not None:
+            self.volume["max"] = out["vol_max"]
+        if out.get("vol_min") is not None:
+            self.volume["min"] = out["vol_min"]
+        if out.get("muted") is not None:
+            self.volume["muted"] = out["muted"]
+        if out.get("super_eco") is not None:
+            self.veh_mode["super_eco"] = out["super_eco"]
+            self.veh_mode["updated"] = time.time()
+        if out.get("lyric") is not None:
+            self.lyric["text"] = out["lyric"]
+            self.lyric["updated"] = time.time()
 
     # ---------- 控制（MQTT 主 / 云端备） ----------
     async def _send_mqtt(
@@ -609,6 +830,143 @@ class ImLink:
             self.seats[seat][kind] = level
             self._notify()
         return ok
+
+    # ---- 座椅按摩（仅 MQTT；云端无按摩指令）----
+    async def _massage_send(self, seat: str, fn: str, value) -> bool:
+        if not self.available or seat not in MASSAGE_POS:
+            return False
+        body: dict = {"method": "POST", "position": MASSAGE_POS[seat]}
+        if value is not None:
+            body["value"] = value
+        # seatMassageSwitch 车端不回 ret 应答，_send_mqtt 会在无应答时按链路存活判成功
+        ok = await self._send_mqtt(fn, "seat", body, timeout=1.8)
+        if ok:
+            self.last_via = "mqtt"
+        return ok
+
+    async def async_massage_switch(self, seat: str, on: bool) -> bool:
+        """总开关。开启必须发数字 1（字符串 "on" 车端 ret=5 直接拒），关闭发 "0"。"""
+        ok = await self._massage_send(seat, "seatMassageSwitch", 1 if on else "0")
+        if ok:
+            self.massage[seat]["on"] = on
+            if not on:
+                self.massage[seat].update({"body": "off", "mode": None, "strength": None})
+            self._notify()
+            await self.async_poll_massage(seat)
+        return ok
+
+    async def async_massage_body(self, seat: str, body_value: str) -> bool:
+        """部位。必须先开按摩；换部位后模式随部位变化（缓存清空，回读为准）。"""
+        if not (self.massage[seat].get("on") or False):
+            # 未开按摩时先自动打开，避免车端 ret=1
+            await self.async_massage_switch(seat, True)
+        ok = await self._massage_send(seat, "setSeatMassageBody", body_value)
+        if ok:
+            self.massage[seat]["body"] = body_value
+            self.massage[seat]["mode"] = None
+            self._notify()
+            await self.async_poll_massage(seat)
+        return ok
+
+    async def async_massage_mode(self, seat: str, mode_value: str) -> bool:
+        ok = await self._massage_send(seat, "setSeatMassageMode", mode_value)
+        if ok:
+            self.massage[seat]["mode"] = mode_value
+            self._notify()
+            await self.async_poll_massage(seat)
+        return ok
+
+    async def async_massage_strength(self, seat: str, level: str) -> bool:
+        ok = await self._massage_send(seat, "setSeatMassageStrength", level)
+        if ok:
+            self.massage[seat]["strength"] = level
+            self._notify()
+            await self.async_poll_massage(seat)
+        return ok
+
+    async def async_massage_stone(self, seat: str, on: bool) -> bool:
+        ok = await self._massage_send(seat, "heatStoneMassage", "on" if on else "off")
+        if ok:
+            self.massage[seat]["stone"] = on
+            self._notify()
+            await self.async_poll_massage(seat)
+        return ok
+
+    async def async_poll_massage(self, seat: str | None = None) -> None:
+        if not self.available:
+            return
+        data = await self.hass.async_add_executor_job(self._poll_massage, seat)
+        if data:
+            self._apply_slow(data)
+            self._notify()
+
+    async def async_load_massage_tables(self) -> None:
+        """按座拉取部位表（内含每部位可用模式）与力度表，拉不到的座留空由实体用兜底表。"""
+        if not self.available or self._tables_loading:
+            return
+        self._tables_loading = True
+        try:
+            data = await self.hass.async_add_executor_job(self._poll_massage_tables)
+            if data:
+                self.massage_tables.update(data)
+                self._notify()
+        finally:
+            self._tables_loading = False
+
+    def _poll_massage_tables(self) -> dict:
+        out: dict = {}
+        c = self._client
+        for seat, pos in MASSAGE_POS.items():
+            bodies: list = []
+            try:
+                r = c.request_sync(
+                    "getAIOSSeatMassageBodyList", "seat", {"method": "GET", "position": pos},
+                    timeout=1.2, match={"position": pos},
+                )
+                raw = (r or {}).get("data")
+                items = raw.get("value") if isinstance(raw, dict) else raw
+                if isinstance(items, list):
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        val = it.get("value")
+                        if not val:
+                            continue
+                        modes = []
+                        for m in it.get("mode") or []:
+                            if isinstance(m, dict) and m.get("value"):
+                                modes.append(str(m["value"]))
+                            elif isinstance(m, str) and m:
+                                modes.append(m)
+                        bodies.append({
+                            "value": str(val),
+                            "name": it.get("name") or str(val),
+                            "modes": modes,
+                        })
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("按摩部位表拉取失败(%s)", seat, exc_info=True)
+            entry: dict = {}
+            if bodies:
+                entry["bodies"] = bodies
+            try:
+                r = c.request_sync(
+                    "getAIOSSeatMassageStrengthLevelList", "seat",
+                    {"method": "GET", "position": pos}, timeout=1.0, match={"position": pos},
+                )
+                raw = (r or {}).get("data")
+                items = raw.get("value") if isinstance(raw, dict) else raw
+                strengths = [
+                    {"value": str(it["value"]), "name": it.get("name") or str(it["value"])}
+                    for it in (items or [])
+                    if isinstance(it, dict) and it.get("value")
+                ]
+                if strengths:
+                    entry["strengths"] = strengths
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("按摩力度表拉取失败(%s)", seat, exc_info=True)
+            if entry:
+                out[seat] = entry
+        return out
 
     # ---- 音乐 ----
     async def async_music_control(self, action: str) -> bool:

@@ -10,6 +10,7 @@ import logging
 from time import monotonic
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.device_registry import DeviceInfo  # noqa: F401 (已在上文导入)
@@ -27,6 +28,7 @@ from .const import (
     DOMAIN,
     FRIDGE_OFF,
     FRIDGE_ON,
+    MASSAGE_SEATS,
     USG_MD_LABELS,
     WINDOW_CLOSE,
     WINDOW_CLOSE_TRAVEL_SECONDS,
@@ -42,7 +44,7 @@ async def async_setup_entry(hass, entry, async_add):
     store = hass.data[DOMAIN][entry.entry_id]
 
     def _add_for(vstore):
-        async_add([
+        ents = [
             ZhijiSentrySwitch(vstore),
             BookingChargingSwitch(vstore),
             SteeringWheelHeatSwitch(vstore),
@@ -51,7 +53,12 @@ async def async_setup_entry(hass, entry, async_add):
             RemotePowerSwitch(vstore),
             WindowSwitch(vstore),
             TempSyncSwitch(vstore),
-        ])
+        ]
+        if vstore.get("link"):
+            for seat, label in MASSAGE_SEATS:
+                ents.append(MassageSwitch(vstore, seat, label))
+                ents.append(HeatStoneSwitch(vstore, seat, label))
+        async_add(ents)
 
     for vstore in get_vehicle_stores(store):
         _add_for(vstore)
@@ -605,4 +612,97 @@ class TempSyncSwitch(CoordinatorEntity, SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs) -> None:
         self._store["temp_sync"] = False
+        self.async_write_ha_state()
+
+
+# ==================== 座椅按摩（仅车机 MQTT，四座） ====================
+
+class _MassageSwitchBase(SwitchEntity):
+    _attr_has_entity_name = True
+
+    def __init__(self, store: dict, seat: str, label: str):
+        self._store = store
+        self._link = store["link"]
+        self._seat = seat
+        self._label = label
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return self._link.available
+
+    @property
+    def _state(self) -> dict:
+        return self._link.massage.get(self._seat) or {}
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {
+            "MQTT在线": self._link.available,
+            "原始部位值": self._state.get("body"),
+            "原始模式值": self._state.get("mode"),
+            "原始力度值": self._state.get("strength"),
+        }
+
+
+class MassageSwitch(_MassageSwitchBase):
+    """座椅按摩总开关。关闭发 "0"（运行中发 off 偶发被忽略），关闭后部位/模式一并清空。"""
+
+    _attr_icon = "mdi:seat-recline-extra"
+
+    def __init__(self, store: dict, seat: str, label: str):
+        super().__init__(store, seat, label)
+        self._attr_name = f"座椅按摩·{label}"
+        self._attr_unique_id = f"{store['vin']}_massage_{seat}"
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._state.get("on")
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._link.async_massage_switch(self._seat, True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._link.async_massage_switch(self._seat, False)
+        self.async_write_ha_state()
+
+
+class HeatStoneSwitch(_MassageSwitchBase):
+    """热石按摩（独立开关，与按摩总开关无强制先后关系）。"""
+
+    _attr_icon = "mdi:fire"
+
+    def __init__(self, store: dict, seat: str, label: str):
+        super().__init__(store, seat, label)
+        self._attr_name = f"座椅热石按摩·{label}"
+        self._attr_unique_id = f"{store['vin']}_heat_stone_{seat}"
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._state.get("stone")
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._link.async_massage_stone(self._seat, True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._link.async_massage_stone(self._seat, False)
         self.async_write_ha_state()
