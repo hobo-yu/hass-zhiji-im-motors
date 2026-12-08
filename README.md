@@ -37,13 +37,18 @@
 
 ## 安装
 
-### 方式一：HACS（推荐）
+### 方式一：Marketplace / HACS（推荐）
 
-1. HACS → 右上角菜单 → **自定义存储库**
-2. 仓库地址填 `https://github.com/hobo-yu/hass-zhiji-im-motors`，类型选 **Integration**
-3. 搜索「智己汽车」安装，重启 Home Assistant
+**Home Assistant 2026.11 及以上**（HACS 已内置为 Marketplace）：
 
-> HA 2026.11 起 HACS 已内置为官方 Marketplace，操作路径为 设置 → Marketplace → 自定义存储库，填同一个地址即可。
+1. 设置 → **Marketplace**（首次使用会要求先连接 GitHub 账号）
+2. 右上角 **Add from link**，填 `https://github.com/hobo-yu/hass-zhiji-im-motors`，类型选 **Integration**，添加
+3. 进入该条目点安装。装完会直接打开集成配置页，不用重启；之后更新版本需要重启一次
+
+**Home Assistant 2026.10 及以下**（独立 HACS）：
+
+1. HACS → 右上角菜单 → **自定义存储库**，填同一个地址，类型选 **Integration**
+2. 搜索「智己汽车」安装，重启 Home Assistant
 
 ### 方式二：手动
 
