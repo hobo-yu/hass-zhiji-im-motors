@@ -10,11 +10,13 @@
     "@hobo-yu"
   ],
   "config_flow": true,
-  "dependencies": [],
-  "documentation": "https://github.com/hobo-yu/hass-zhiji-im",
+  "dependencies": [
+    "http"
+  ],
+  "documentation": "https://github.com/hobo-yu/hass-zhiji-im-motors",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/hobo-yu/hass-zhiji-im/issues",
+  "issue_tracker": "https://github.com/hobo-yu/hass-zhiji-im-motors/issues",
   "requirements": [
     "paho-mqtt>=2.1.0"
   ],
