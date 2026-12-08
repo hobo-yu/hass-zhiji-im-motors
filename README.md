@@ -95,6 +95,12 @@ After signing in, the integration lists every vehicle on the account. You can se
 
 When the car and Home Assistant are on the same network, enter the head unit IP (for example `192.168.1.50`; on the car's own hotspot it is `192.168.100.1`). MQTT then becomes the primary link with millisecond latency and the cloud is used as a fallback. The sunshade and media player entities only become available once this is filled in; leave it empty to use the cloud only.
 
+## Optional: custom music card
+
+The repository's `www/zhiji_im/` directory contains a custom music card (`zhiji-music-card.js`) and per-source logos (`sources/*.svg` — QQ Music, NetEase Cloud, Ximalaya, IM Music, Bluetooth, USB, online radio) used as a fallback when a track has no cover art. Requires the head unit MQTT link.
+
+To install, copy the whole `www/zhiji_im/` directory into your HA config folder so it ends up at `/config/www/zhiji_im/`, then add `/local/zhiji_im/zhiji-music-card.js?v=2` as a JavaScript Module resource under Settings → Dashboards → Resources. Add a manual card of type `custom:zhiji-music-card` with an `entity`. The built-in media card already shows source and volume; this card just combines cover, seek bar and volume slider in one place.
+
 ## Optional: bridge ESPHome devices
 
 The options flow can bridge entities from an ESPHome device (for example a DIY charge port flap controller) into this integration as child entities, with entity picking and display name overrides. It is a Home Assistant side proxy and does not touch the device's own automations.

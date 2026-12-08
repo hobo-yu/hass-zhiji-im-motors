@@ -40,9 +40,6 @@ PLATFORMS = [
     Platform.MEDIA_PLAYER,
 ]
 
-# 本集成只通过 config entry 配置，不提供 YAML 配置；显式声明可避免 hassfest 告警
-CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-
 
 async def _build_vehicle_store(
     hass: HomeAssistant,
@@ -121,7 +118,6 @@ async def _build_vehicle_store(
         "token": token,
         "esphome_entities": normalize_esphome_entities(entry.data.get("esphome_entities")),
         "last_control": {},
-        "temp_sync": bool(entry.options.get("temp_sync", False)),
     }
 
 
@@ -517,7 +513,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 记录最近一次控车结果（供实体展示 pending/失败原因）
     store["last_control"] = {}
-    store["temp_sync"] = bool(entry.options.get("temp_sync", False))
 
     # 局域网 MQTT 主链路（车机 8883）：发现失败/车辆离线时实体自动回落云端
     mqtt_host = entry.data.get("mqtt_host") or entry.options.get("mqtt_host") or "192.168.100.1"

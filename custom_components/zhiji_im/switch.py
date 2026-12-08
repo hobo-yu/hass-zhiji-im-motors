@@ -15,7 +15,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.device_registry import DeviceInfo  # noqa: F401 (已在上文导入)
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .proxy import add_proxies, get_vehicle_stores
@@ -52,7 +51,6 @@ async def async_setup_entry(hass, entry, async_add):
             FridgeSwitch(vstore),
             RemotePowerSwitch(vstore),
             WindowSwitch(vstore),
-            TempSyncSwitch(vstore),
         ]
         if vstore.get("link"):
             for seat, label in MASSAGE_SEATS:
@@ -568,51 +566,6 @@ class WindowSwitch(ZhijiControlSwitchBase):
         if self._close_timer_cancel is not None:
             self._close_timer_cancel()
             self._close_timer_cancel = None
-
-
-class TempSyncSwitch(CoordinatorEntity, SwitchEntity, RestoreEntity):
-    """温度同步开关：开启后左（主驾）区设置温度会联动右（副驾）区。
-
-    车端没有"温区同步"指令，这是 HA 侧策略：只影响后续设温动作，不改车端状态。
-    """
-
-    _attr_has_entity_name = True
-    _attr_name = "空调温度同步"
-    _attr_icon = "mdi:thermometer-lines"
-
-    def __init__(self, store: dict):
-        super().__init__(store["coordinator"])
-        self._store = store
-        self._attr_unique_id = f"{store['vin']}_temp_sync"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, store["vin"])},
-            name="智己汽车",
-            manufacturer="IM Motors",
-        )
-
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        last = await self.async_get_last_state()
-        on = bool(last and last.state == "on")
-        self._store["temp_sync"] = on
-
-    @property
-    def is_on(self) -> bool:
-        return bool(self._store.get("temp_sync"))
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        return {
-            "说明": "开启后：左侧（主驾）调温会同步到右侧（副驾）；车端无原生同步指令，属 HA 侧联动",
-        }
-
-    async def async_turn_on(self, **kwargs) -> None:
-        self._store["temp_sync"] = True
-        self.async_write_ha_state()
-
-    async def async_turn_off(self, **kwargs) -> None:
-        self._store["temp_sync"] = False
-        self.async_write_ha_state()
 
 
 # ==================== 座椅按摩（仅车机 MQTT，四座） ====================

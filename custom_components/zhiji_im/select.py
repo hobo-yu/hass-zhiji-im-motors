@@ -58,7 +58,6 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add) -> None:
 class SeatLevelSelect(SelectEntity):
     _attr_has_entity_name = True
     _attr_options = list(LEVELS.keys())
-    _attr_icon = "mdi:car-seat-heater"
 
     def __init__(self, store: dict, seat: str, label: str, kind: str):
         self._store = store
@@ -66,6 +65,7 @@ class SeatLevelSelect(SelectEntity):
         self._seat = seat
         self._kind = kind
         suffix = "加热" if kind == "heat" else "通风"
+        self._attr_icon = "mdi:car-seat-heater" if kind == "heat" else "mdi:car-seat-cooler"
         self._attr_name = f"座椅{suffix}·{label}"
         self._attr_unique_id = f"{store['vin']}_seat_{kind}_{seat}"
         self._attr_device_info = DeviceInfo(

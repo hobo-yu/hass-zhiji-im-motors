@@ -36,6 +36,19 @@ TEMP_MAX = 30
 FAN_FRONT = ["auto"] + [f"level_{i}" for i in range(1, 8)] + ["off"]
 FAN_REAR = ["Auto"] + [str(i) for i in range(0, 8)]
 
+# 车端风向枚举（aircondition 域 get/setWindDirection）→ 中文
+WIND_NAME = {
+    "face": "吹面",
+    "foot": "吹脚",
+    "face_foot": "面+脚",
+    "foot_defrost": "脚+除霜",
+    "defrost": "除霜",
+    "face_foot_defrost": "面+脚+除霜",
+    "face_defrost": "面+除霜",
+    "auto": "自动",
+}
+WIND_VALUE = {v: k for k, v in WIND_NAME.items()}
+
 OPTIMISTIC_TTL = 30  # 乐观状态有效期（秒）
 
 ZONES = {
@@ -100,6 +113,14 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         )
         self._attr_hvac_modes = list(self._cfg["modes"])
         self._attr_fan_modes = FAN_REAR if zone == "rear" else FAN_FRONT
+        self._attr_supported_features |= ClimateEntityFeature.SWING_MODE
+        if zone == "rear":
+            # 2026-12-07 19:xx 真车实测：后排 setWindDirection pos=09 支持 face/foot/auto，
+            # defrost 与组合档被车端拒绝（ret=1 other error），所以只给出这三档。
+            self._attr_swing_modes = ["吹面", "吹脚", "自动"]
+        else:
+            # 前排 get/setWindDirection 共用 pos=0，八档全支持。
+            self._attr_swing_modes = list(WIND_NAME.values())
         if zone == "left":
             self._attr_preset_modes = ["普通", "极速制冷", "极速加热"]
             self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
@@ -183,6 +204,15 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         return None
 
     @property
+    def swing_mode(self) -> str | None:
+        if not self._mqtt_on:
+            return None
+        raw = (self._link.ac.get(self._zone) or {}).get("wind")
+        if raw is None:
+            return None
+        return WIND_NAME.get(str(raw).lower(), str(raw))
+
+    @property
     def preset_mode(self) -> str | None:
         if self._zone != "left":
             return None
@@ -208,9 +238,11 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
                 {
                     "车端空调状态": self._cloud_ac.get("acStatus"),
                     "车外温度": self._cloud_period.get("outsideCarTemperature"),
-                    "温度同步": bool(self._store.get("temp_sync")),
                 }
             )
+        elif self._zone == "rear":
+            raw = (self._link.ac.get("rear") or {}).get("wind") if self._mqtt_on else None
+            attrs["风向"] = WIND_NAME.get(str(raw).lower(), raw) if raw else None
         return attrs
 
     # ---------- 控制 ----------
@@ -239,10 +271,6 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         if not ok:
             raise HomeAssistantError("温度设置失败（MQTT 与云端均不可用）")
         self._set_optimistic(temp=temp, hvac="auto" if was_auto else "cool")
-        if self._zone == "left" and self._store.get("temp_sync"):
-            synced = await self._link.async_ac_set_temperature("right", temp, dual=False)
-            if not synced:
-                _LOGGER.info("温度同步：右区（副驾）未同步成功（车机不在线或指令被拒）")
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -282,6 +310,19 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         ok = await self._link.async_ac_set_fan(self._zone, fan_mode)
         if not ok:
             raise HomeAssistantError("风量设置失败（MQTT 离线）")
+        self.async_write_ha_state()
+
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
+        if not self._link:
+            raise HomeAssistantError("MQTT 通道未初始化")
+        value = WIND_VALUE.get(swing_mode, swing_mode)
+        if self._zone == "rear" and value not in ("face", "foot", "auto"):
+            raise HomeAssistantError(
+                "后排风向只支持吹面 / 吹脚 / 自动（车端不支持其他档位）"
+            )
+        ok = await self._link.async_ac_set_wind(self._zone, value)
+        if not ok:
+            raise HomeAssistantError("风向设置失败（MQTT 离线或车端不支持）")
         self.async_write_ha_state()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:

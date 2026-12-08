@@ -99,7 +99,8 @@ class ImLink:
 
         # ---- 状态缓存 ----
         self.ac: dict[str, dict] = {
-            p: {"temp": None, "auto": None, "fan": None} for p in ("left", "right", "rear")
+            p: {"temp": None, "auto": None, "fan": None, "wind": None}
+            for p in ("left", "right", "rear")
         }
         self.ac_power: bool | None = None
         self.seats: dict[str, dict] = {
@@ -116,6 +117,8 @@ class ImLink:
             "position_ms": 0,
             "duration_ms": 0,
             "audio_id": None,
+            "cp_id": None,
+            "is_live": None,
         }
         self.shade: dict = {
             "front": {"pct": None, "status": None},
@@ -348,6 +351,8 @@ class ImLink:
             ("cover", "cover"),
             ("collect", "collectName"),
             ("album", "albumName"),
+            ("cp_id", "cpId"),
+            ("is_live", "isLive"),
         )
         for dst, src in simple:
             if payload.get(src) is not None:
@@ -395,6 +400,12 @@ class ImLink:
             self.ac[zone]["auto"] = str(value).lower() in ("on", "1", "true")
         elif fn == "getWindSize":
             self.ac[zone]["fan"] = value
+        elif fn == "getWindDirection":
+            self.ac[zone]["wind"] = value
+            if zone in ("left", "right"):
+                # 前排风向与风量一样共用一套出风口
+                self.ac["left"]["wind"] = value
+                self.ac["right"]["wind"] = value
 
     # ---------- 周期轮询 ----------
     async def _refresh_loop(self) -> None:
@@ -454,6 +465,14 @@ class ImLink:
         if r and isinstance(r.get("data"), dict):
             out["auto_left"] = r["data"].get("value")
             out["auto_right"] = r["data"].get("value")
+        # 风向：前排共用（同风量），后排独立
+        r = c.ac_get("getWindDirection", "0", timeout=1.2)
+        if r and isinstance(r.get("data"), dict):
+            out["wind_left"] = r["data"].get("value")
+            out["wind_right"] = r["data"].get("value")
+        r = c.ac_get("getWindDirection", "09", timeout=1.2)
+        if r and isinstance(r.get("data"), dict):
+            out["wind_rear"] = r["data"].get("value")
         # 后排风量/ AUTO 走 acVolumeRear + 大写 GET
         r = c.ac_get("acVolumeRear", "09", timeout=1.2, method="GET")
         if r and isinstance(r.get("data"), dict):
@@ -475,6 +494,8 @@ class ImLink:
                     pass
             if f"fan_{zone}" in out:
                 self.ac[zone]["fan"] = out[f"fan_{zone}"]
+            if f"wind_{zone}" in out:
+                self.ac[zone]["wind"] = out[f"wind_{zone}"]
             if f"auto_{zone}" in out:
                 self.ac[zone]["auto"] = str(out[f"auto_{zone}"]).lower() in (
                     "on",
@@ -809,6 +830,24 @@ class ImLink:
             self._notify()
         return ok
 
+    async def async_ac_set_wind(self, zone: str, value: str) -> bool:
+        """风向。前排与风量一样共用一套出风口（pos=0），后排独立（pos=09）。"""
+        pos = "09" if zone == "rear" else "0"
+        ok = await self._send_mqtt(
+            "setWindDirection",
+            "aircondition",
+            {"method": "POST", "value": value, "position": pos},
+            timeout=3.0,  # 车机 Wi-Fi 弱时 RTT 可达 1.5s，用默认 1.5s 会误判超时
+            probe={"fn": "getWindDirection", "pos": pos},
+        )
+        if ok:
+            self.ac[zone]["wind"] = value
+            if zone != "rear":
+                self.ac["left"]["wind"] = value
+                self.ac["right"]["wind"] = value
+            self._notify()
+        return ok
+
     async def async_seat_set(self, seat: str, kind: str, level: str, dual: bool = True) -> bool:
         """level: off/low/mid/high；MQTT 主，云端备（三排无云端）。"""
         pos = SEAT_POS[seat]
@@ -1000,6 +1039,26 @@ class ImLink:
         )
         if ok:
             self.music["position_ms"] = int(position_s) * 1000
+            self._notify()
+        return ok
+
+    # ---- 音量 ----
+    async def async_set_volume(self, level: int) -> bool:
+        """设绝对音量（车端 0~39，实际区间以读到 min/max 为准）。"""
+        lo = self.volume.get("min")
+        hi = self.volume.get("max")
+        try:
+            lo = int(lo) if lo is not None else 0
+            hi = int(hi) if hi is not None else 39
+        except (TypeError, ValueError):
+            lo, hi = 0, 39
+        lv = max(lo, min(hi, int(level)))
+        ok = await self._send_mqtt(
+            "volumeChanged", "volume", {"method": "POST", "volume": lv}, timeout=1.5
+        )
+        if ok:
+            self.volume["level"] = lv
+            self.volume["updated"] = time.time()
             self._notify()
         return ok
 

@@ -41,6 +41,37 @@ PLAY_STATE_DESC = {
     7: "已销毁",
 }
 
+# currentSongChanged.cpId 音源标识（取自官方/三方 App 的映射表）
+SOURCE_NAME = {
+    "qq": "QQ音乐",
+    "wangyiyun": "网易云音乐",
+    "ximalaya": "喜马拉雅",
+    "imusic": "IM Music",
+    "bt_music": "蓝牙",
+    "local_music": "U盘",
+}
+
+# 动态图标：按音源切换相近的 MDI 图标（卡片左上角、设备页都会跟着变）
+SOURCE_ICON = {
+    "qq": "mdi:qqchat",
+    "wangyiyun": "mdi:music-circle",
+    "ximalaya": "mdi:headphones",
+    "imusic": "mdi:music",
+    "bt_music": "mdi:bluetooth-audio",
+    "local_music": "mdi:usb-flash-drive",
+}
+
+# 无封面时的兜底图：/config/www/zhiji_im/sources/<key>.svg
+SOURCE_LOGO = {
+    "qq": "qq",
+    "wangyiyun": "wangyiyun",
+    "ximalaya": "ximalaya",
+    "imusic": "imusic",
+    "bt_music": "bt_music",
+    "local_music": "local_music",
+}
+LOGO_BASE = "/local/zhiji_im/sources"
+
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add) -> None:
     store = hass.data[DOMAIN][entry.entry_id]
@@ -54,7 +85,6 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add) -> None:
 class ZhijiMediaPlayer(MediaPlayerEntity):
     _attr_has_entity_name = True
     _attr_name = "车机音乐"
-    _attr_icon = "mdi:music"
     _attr_supported_features = (
         MediaPlayerEntityFeature.PLAY
         | MediaPlayerEntityFeature.PAUSE
@@ -62,6 +92,8 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
         | MediaPlayerEntityFeature.PREVIOUS_TRACK
         | MediaPlayerEntityFeature.SEEK
         | MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.VOLUME_SET
+        | MediaPlayerEntityFeature.VOLUME_STEP
     )
 
     def __init__(self, store: dict):
@@ -118,6 +150,32 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
         return self._link.music.get("cover")
 
     @property
+    def icon(self) -> str:
+        """按当前音源动态切换 MDI 图标（无音源信息时回落到 mdi:music）。"""
+        if self._link.music.get("is_live"):
+            return "mdi:radio-tower"
+        cp = str(self._link.music.get("cp_id") or "")
+        return SOURCE_ICON.get(cp, "mdi:music")
+
+    @property
+    def entity_picture(self) -> str | None:
+        """有封面就用封面；没有封面时用车机音源的 logo 兜底。
+
+        兜底图放在 /config/www/zhiji_im/sources/，是 512×512 的方形品牌色块，
+        媒体卡片铺满背景、设备页小图都能看。
+        """
+        cover = self._link.music.get("cover")
+        if cover:
+            return cover
+        if self._link.music.get("is_live"):
+            return f"{LOGO_BASE}/radio.svg"
+        cp = str(self._link.music.get("cp_id") or "")
+        key = SOURCE_LOGO.get(cp)
+        if key:
+            return f"{LOGO_BASE}/{key}.svg"
+        return None
+
+    @property
     def media_duration(self) -> int | None:
         dur = self._link.music.get("duration_ms") or 0
         return int(dur / 1000) if dur else None
@@ -131,6 +189,51 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
     def media_position_updated_at(self) -> datetime | None:
         return self._pos_updated
 
+    # ---- 音源（cpId，如 qq→QQ音乐）----
+    @property
+    def source(self) -> str | None:
+        if self._link.music.get("is_live"):
+            return "在线电台"
+        cp = self._link.music.get("cp_id")
+        if not cp:
+            return None
+        return SOURCE_NAME.get(str(cp), str(cp))
+
+    @property
+    def app_name(self) -> str | None:
+        """内置媒体卡片第二行取的就是 app_name（未设 media_content_type 时）。
+
+        拼成「歌手 · 音源」，这样卡片上歌手和音源都能看到；纯音源值仍在 source 里。
+        """
+        src = self.source
+        if not src:
+            return None
+        artist = self._link.music.get("artist")
+        return f"{artist} · {src}" if artist else src
+
+    # ---- 音量（车端为整数档位，0~39；HA 侧换算成 0~1）----
+    def _vol_range(self) -> tuple[int, int]:
+        v = self._link.volume
+        try:
+            lo = int(v.get("min")) if v.get("min") is not None else 0
+            hi = int(v.get("max")) if v.get("max") is not None else 39
+        except (TypeError, ValueError):
+            lo, hi = 0, 39
+        return (lo, hi if hi > lo else lo + 39)
+
+    @property
+    def volume_level(self) -> float | None:
+        lv = self._link.volume.get("level")
+        if lv is None:
+            return None
+        lo, hi = self._vol_range()
+        return max(0.0, min(1.0, (float(lv) - lo) / (hi - lo)))
+
+    @property
+    def volume_step(self) -> float:
+        lo, hi = self._vol_range()
+        return 1.0 / (hi - lo)
+
     @property
     def extra_state_attributes(self) -> dict:
         return {
@@ -140,6 +243,10 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
                 self._link.music.get("play_state")
             ) or self._link.music.get("play_state_desc"),
             "所属歌单": self._link.music.get("collect"),
+            "音源标识": self._link.music.get("cp_id"),
+            "是否直播": self._link.music.get("is_live"),
+            "音量档位": self._link.volume.get("level"),
+            "音量范围": "%s~%s" % self._vol_range(),
             "MQTT在线": self._link.available,
             "控制链路": self._link.last_via,
         }
@@ -163,3 +270,18 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
         # 车机不支持按 URL 指定曲目，仅做恢复播放（保持 HA 侧调用不报错）
         await self._link.async_music_control("resume")
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        lo, hi = self._vol_range()
+        target = int(round(lo + max(0.0, min(1.0, float(volume))) * (hi - lo)))
+        await self._link.async_set_volume(target)
+
+    async def async_volume_up(self) -> None:
+        cur = self._link.volume.get("level")
+        base = int(cur) if cur is not None else self._vol_range()[0]
+        await self._link.async_set_volume(base + 1)
+
+    async def async_volume_down(self) -> None:
+        cur = self._link.volume.get("level")
+        base = int(cur) if cur is not None else self._vol_range()[0]
+        await self._link.async_set_volume(base - 1)
