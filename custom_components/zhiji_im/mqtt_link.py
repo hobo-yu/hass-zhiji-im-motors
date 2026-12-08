@@ -1,0 +1,697 @@
+"""MQTT 主 / 云端备 双链路封装 + 局域网状态缓存。
+
+职责：
+- 管理 ImMqttClient 生命周期；
+- 周期轮询车机本地状态（空调/座椅/遮阳帘/音乐/导航）写入缓存；
+- 订阅推送（导航/音乐进度/遮阳帘状态等）实时更新缓存；
+- 控制指令：MQTT 在线走 MQTT（毫秒级），离线/超时自动回落云端 control3。
+
+所有实体通过 add_listener 注册回调，缓存变化即刷新状态。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any, Callable
+
+from .const import (
+    AC_OFF,
+    AC_ON,
+    AC_SET_TEMP,
+    SEAT_BITMASK,
+    SEAT_HEATING_CMD,
+    SEAT_VENT_CMD,
+)
+from .mqtt_client import ImMqttClient
+
+_LOGGER = logging.getLogger(__name__)
+
+AC_POS = {"left": "0", "right": "1", "rear": "09"}
+SEAT_POS = {
+    "driver": "0",
+    "passenger": "1",
+    "rear_left": "2",
+    "rear_right": "3",
+    "third_left": "05",
+    "third_right": "06",
+}
+
+# 云座椅位码（三排云端不支持）
+CLOUD_SEAT = {
+    "driver": SEAT_BITMASK["driver"],
+    "passenger": SEAT_BITMASK["passenger"],
+    "rear_left": SEAT_BITMASK["rear_left"],
+    "rear_right": SEAT_BITMASK["rear_right"],
+}
+CLOUD_SEAT_LEVEL = {"off": 0, "low": 1, "mid": 2, "high": 3}
+
+POLL_FAST = 10      # 空调轮询间隔（秒）
+POLL_SLOW = 30      # 座椅/遮阳帘/音乐
+
+
+class ImLink:
+    def __init__(self, hass, store: dict, host: str, mac: str | None = None):
+        self.hass = hass
+        self.store = store
+        self.vin = store["vin"]
+        self._client = ImMqttClient(hass, host, store["vin"], mac=mac)
+        self._listeners: list[Callable[[], None]] = []
+        self._task: asyncio.Task | None = None
+        self._stopped = False
+
+        # ---- 状态缓存 ----
+        self.ac: dict[str, dict] = {
+            p: {"temp": None, "auto": None, "fan": None} for p in ("left", "right", "rear")
+        }
+        self.ac_power: bool | None = None
+        self.seats: dict[str, dict] = {
+            s: {"heat": None, "vent": None} for s in SEAT_POS
+        }
+        self.music: dict = {
+            "title": None,
+            "artist": None,
+            "album": None,
+            "collect": None,
+            "cover": None,
+            "play_state": None,
+            "play_state_desc": None,
+            "position_ms": 0,
+            "duration_ms": 0,
+            "audio_id": None,
+        }
+        self.shade: dict = {
+            "front": {"pct": None, "status": None},
+            "rear": {"pct": None, "status": None},
+        }
+        self.navi: dict = {"status": None, "guide": None, "updated": None}
+        self.last_via: str | None = None  # 最近一次控制链路 mqtt/cloud
+        self._degraded_until = 0.0  # 指令失败后短期降级（车机睡眠时避免每条指令都等超时）
+        self._last_probe = 0.0  # 上次地址探测时间
+
+        # 推送订阅
+        for fn in (
+            "positionChanged",
+            "currentSongChanged",
+            "playStatusChanged",
+            "naviGuideInfoChanged",
+            "navigationStatus",
+            "sunroofShade",
+            "sunroofRearShade",
+            "sunroofPercentage",
+            "sunroofRearPercentage",
+            "getTemperature",
+            "getACStatus",
+            "getAUTOStatus",
+            "getWindSize",
+        ):
+            self._client.add_listener(fn, self._make_push_handler(fn))
+
+        self._client.add_state_listener(self._on_link_state)
+
+    # ---------- 生命周期 ----------
+    async def async_start(self) -> None:
+        host = await self.hass.async_add_executor_job(self._resolve_host)
+        if host and host != self._client.host:
+            self._client.host = host
+        self._client.start()
+        self._task = self.hass.async_create_task(self._refresh_loop())
+
+    def _candidates(self) -> list[str]:
+        """车机 8883 候选地址：配置值优先，其次 mDNS 名，最后热点网关。"""
+        out: list[str] = []
+        for h in (
+            self._client.host,
+            "immotors.lan",
+            "192.168.100.1",
+        ):
+            if h and h not in out:
+                out.append(h)
+        return out
+
+    def _resolve_host(self) -> str | None:
+        """按候选顺序 TCP 探测 8883，返回第一个可连地址（executor 内执行）。"""
+        import socket
+
+        for h in self._candidates():
+            try:
+                with socket.create_connection((h, self._client.port), timeout=0.8):
+                    if h != self._client.host:
+                        _LOGGER.info("IM 车机地址探测：%s 可达", h)
+                    return h
+            except OSError:
+                continue
+        return None
+
+    async def async_stop(self) -> None:
+        self._stopped = True
+        if self._task:
+            self._task.cancel()
+            self._task = None
+        await self.hass.async_add_executor_job(self._client.stop)
+        self._listeners.clear()
+
+    @property
+    def available(self) -> bool:
+        if time.time() < self._degraded_until:
+            return False
+        return self._client.available
+
+    @property
+    def mac(self) -> str:
+        return self._client.mac
+
+    # ---------- 监听 ----------
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.append(cb)
+
+        def _remove():
+            if cb in self._listeners:
+                self._listeners.remove(cb)
+
+        return _remove
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("IM 状态监听回调异常", exc_info=True)
+
+    def _on_link_state(self, ok: bool) -> None:
+        _LOGGER.info("IM MQTT 通道状态: %s", "在线" if ok else "离线（控制回落云端）")
+        self._notify()
+
+    # ---------- 推送处理 ----------
+    def _make_push_handler(self, fn: str):
+        def _handler(payload: Any) -> None:
+            self._apply_push(fn, payload)
+
+        return _handler
+
+    def _apply_push(self, fn: str, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        changed = False
+        try:
+            if fn == "positionChanged":
+                pos = payload.get("positionMs")
+                if pos is not None:
+                    self.music["position_ms"] = pos
+                    changed = True
+            elif fn == "currentSongChanged":
+                changed = self._apply_song(payload) or changed
+            elif fn == "playStatusChanged":
+                if payload.get("playState") is not None:
+                    self.music["play_state"] = payload["playState"]
+                    changed = True
+            elif fn == "naviGuideInfoChanged":
+                self.navi["guide"] = payload
+                self.navi["status"] = payload.get("naviStatus") or self.navi["status"]
+                self.navi["updated"] = time.time()
+                changed = True
+            elif fn == "navigationStatus":
+                self.navi["status"] = payload.get("naviStatus") or self.navi["status"]
+                self.navi["guide"] = payload
+                changed = True
+            elif fn in ("sunroofShade", "sunroofRearShade", "sunroofPercentage", "sunroofRearPercentage"):
+                side = "rear" if "Rear" in fn else "front"
+                if "Percentage" in fn:
+                    v = payload.get("value")
+                    try:
+                        self.shade[side]["pct"] = int(v)
+                        changed = True
+                    except (TypeError, ValueError):
+                        pass
+                else:
+                    v = payload.get("value")
+                    if v is not None:
+                        self.shade[side]["status"] = v
+                        changed = True
+            elif fn in ("getTemperature", "getACStatus", "getAUTOStatus", "getWindSize"):
+                self._apply_ac_query(fn, payload)
+                changed = True
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("IM 推送解析异常(%s)", fn, exc_info=True)
+        if changed:
+            self._notify()
+
+    def _apply_song(self, payload: dict) -> bool:
+        """解析 currentSongChanged 报文（车端真实字段：singer 列表 / collectName / cover / duration）。"""
+        if not isinstance(payload, dict):
+            return False
+        changed = False
+        simple = (
+            ("title", "title"),
+            ("play_state", "playState"),
+            ("audio_id", "audioId"),
+            ("cover", "cover"),
+            ("collect", "collectName"),
+            ("album", "albumName"),
+        )
+        for dst, src in simple:
+            if payload.get(src) is not None:
+                if self.music.get(dst) != payload[src]:
+                    self.music[dst] = payload[src]
+                    changed = True
+        # 歌手：singer 是 [{"id":..,"name":..}]，也可能直接给字符串
+        singer = payload.get("singer")
+        if singer is not None:
+            if isinstance(singer, list):
+                name = "、".join(
+                    str(x.get("name")) for x in singer if isinstance(x, dict) and x.get("name")
+                )
+            else:
+                name = str(singer)
+            if name and self.music.get("artist") != name:
+                self.music["artist"] = name
+                changed = True
+        for dst, src in (("duration_ms", "duration"), ("position_ms", "position")):
+            if payload.get(src) is not None:
+                try:
+                    self.music[dst] = int(payload[src])
+                    changed = True
+                except (TypeError, ValueError):
+                    pass
+        if payload.get("playState_desc") and self.music.get("play_state_desc") != payload["playState_desc"]:
+            self.music["play_state_desc"] = payload["playState_desc"]
+            changed = True
+        return changed
+
+    def _apply_ac_query(self, fn: str, payload: dict) -> None:
+        pos = str(payload.get("position") or "")
+        zone = next((z for z, p in AC_POS.items() if p == pos), None)
+        value = payload.get("value")
+        if fn == "getACStatus":
+            self.ac_power = str(value).lower() in ("on", "1", "true")
+        elif zone is None:
+            return
+        elif fn == "getTemperature":
+            try:
+                self.ac[zone]["temp"] = float(value)
+            except (TypeError, ValueError):
+                pass
+        elif fn == "getAUTOStatus":
+            self.ac[zone]["auto"] = str(value).lower() in ("on", "1", "true")
+        elif fn == "getWindSize":
+            self.ac[zone]["fan"] = value
+
+    # ---------- 周期轮询 ----------
+    async def _refresh_loop(self) -> None:
+        await asyncio.sleep(3)
+        round_no = 0
+        while not self._stopped:
+            try:
+                if self.available:
+                    data = await self.hass.async_add_executor_job(self._poll_once)
+                    if data:
+                        self._apply_poll(data)
+                        self._notify()
+                    round_no += 1
+                    if round_no % 6 == 0:  # 约 60s 一次慢轮询
+                        slow = await self.hass.async_add_executor_job(self._poll_slow)
+                        if slow:
+                            self._apply_slow(slow)
+                            self._notify()
+                else:
+                    # 车机不在线：车可能开到别处/换了网络，定期重探候选地址
+                    now = time.time()
+                    if now - self._last_probe > 120:
+                        self._last_probe = now
+                        host = await self.hass.async_add_executor_job(self._resolve_host)
+                        if host and host != self._client.host:
+                            await self.hass.async_add_executor_job(
+                                self._client.set_host, host
+                            )
+                            self._degraded_until = 0
+                            self._notify()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("IM MQTT 轮询异常", exc_info=True)
+            await asyncio.sleep(POLL_FAST)
+
+    def _poll_once(self) -> dict:
+        """同步批量查询（executor 内）。只查关键项，控制往返开销。"""
+        out: dict = {}
+        c = self._client
+        r = c.ac_get("getACStatus", timeout=1.2)
+        if r and r.get("ret") == 0 and isinstance(r.get("data"), dict):
+            out["ac_power"] = r["data"].get("value")
+        for zone, pos in AC_POS.items():
+            r = c.ac_get("getTemperature", pos, timeout=1.2)
+            if r and isinstance(r.get("data"), dict):
+                out[f"temp_{zone}"] = r["data"].get("value")
+        # 前排风机/ AUTO 共用一套（pos=1 独立查询车端不支持 ret=5）
+        r = c.ac_get("getWindSize", "0", timeout=1.2)
+        if r and isinstance(r.get("data"), dict):
+            out["fan_left"] = r["data"].get("value")
+            out["fan_right"] = r["data"].get("value")
+        r = c.ac_get("getAUTOStatus", "0", timeout=1.2)
+        if r and isinstance(r.get("data"), dict):
+            out["auto_left"] = r["data"].get("value")
+            out["auto_right"] = r["data"].get("value")
+        # 后排风量/ AUTO 走 acVolumeRear + 大写 GET
+        r = c.ac_get("acVolumeRear", "09", timeout=1.2, method="GET")
+        if r and isinstance(r.get("data"), dict):
+            out["fan_rear"] = r["data"].get("value")
+        r = c.ac_get("getAUTOStatus", "09", timeout=1.2)
+        if r and isinstance(r.get("data"), dict):
+            out["auto_rear"] = r["data"].get("value")
+        return out
+
+    def _apply_poll(self, out: dict) -> None:
+        if "ac_power" in out and out["ac_power"] is not None:
+            self.ac_power = str(out["ac_power"]).lower() in ("on", "1", "true")
+        for zone in AC_POS:
+            t = out.get(f"temp_{zone}")
+            if t is not None:
+                try:
+                    self.ac[zone]["temp"] = float(t)
+                except (TypeError, ValueError):
+                    pass
+            if f"fan_{zone}" in out:
+                self.ac[zone]["fan"] = out[f"fan_{zone}"]
+            if f"auto_{zone}" in out:
+                self.ac[zone]["auto"] = str(out[f"auto_{zone}"]).lower() in (
+                    "on",
+                    "1",
+                    "true",
+                )
+
+    async def async_poll_seats(self) -> None:
+        """座椅/遮阳帘/音乐按需低频查询。"""
+        if not self.available:
+            return
+        data = await self.hass.async_add_executor_job(self._poll_slow)
+        if data:
+            self._apply_slow(data)
+            self._notify()
+
+    def _poll_slow(self) -> dict:
+        out: dict = {}
+        c = self._client
+        for seat, pos in SEAT_POS.items():
+            for kind, fn in (("heat", "getSeatHeat"), ("vent", "getSeatVentilation")):
+                r = c.request_sync(
+                    fn, "seat", {"method": "GET", "position": pos}, timeout=1.0
+                )
+                if r and isinstance(r.get("data"), dict):
+                    out[f"{seat}_{kind}"] = r["data"].get("value")
+        for side, pct_fn, st_fn in (
+            ("front", "sunroofPercentage", "sunroofShade"),
+            ("rear", "sunroofRearPercentage", "sunroofRearShade"),
+        ):
+            r = c.request_sync(pct_fn, "carbody", {"method": "GET"}, timeout=1.0)
+            if r and isinstance(r.get("data"), dict):
+                out[f"{side}_pct"] = r["data"].get("value")
+            r = c.request_sync(st_fn, "carbody", {"method": "GET"}, timeout=1.0)
+            if r and isinstance(r.get("data"), dict):
+                out[f"{side}_status"] = r["data"].get("value")
+        r = c.request_sync("currentSongChanged", "music", {"method": "GET"}, timeout=1.0)
+        if r and isinstance(r.get("data"), dict):
+            out["song"] = r["data"]
+        r = c.request_sync("navigationStatus", "navigation", {"method": "get"}, timeout=1.0)
+        if r and isinstance(r.get("data"), dict):
+            out["navi"] = r["data"]
+        return out
+
+    def _apply_slow(self, out: dict) -> None:
+        for seat in SEAT_POS:
+            for kind in ("heat", "vent"):
+                k = f"{seat}_{kind}"
+                if k in out and out[k] is not None:
+                    self.seats[seat][kind] = out[k]
+        for side in ("front", "rear"):
+            if f"{side}_pct" in out:
+                try:
+                    self.shade[side]["pct"] = int(out[f"{side}_pct"])
+                except (TypeError, ValueError):
+                    pass
+            if f"{side}_status" in out:
+                self.shade[side]["status"] = out[f"{side}_status"]
+        song = out.get("song")
+        if isinstance(song, dict):
+            self._apply_song(song)
+        navi = out.get("navi")
+        if isinstance(navi, dict) and navi.get("naviStatus"):
+            self.navi["status"] = navi["naviStatus"]
+
+    # ---------- 控制（MQTT 主 / 云端备） ----------
+    async def _send_mqtt(
+        self,
+        fn: str,
+        domain: str,
+        body: dict,
+        timeout: float = 1.5,
+        probe: dict | None = None,
+    ) -> bool:
+        """写指令。ret=0 成功；无应答时用一次读探测判断车机是否睡着。
+
+        车机睡眠（Wi-Fi 掉/网关休眠）时 publish 仍可能"成功"，但不会有任何应答，
+        这时必须立刻判定离线并让调用方走云端备份，而不是每条指令白等超时。
+        """
+        if not self.available:
+            return False
+        sent, ret = await self.hass.async_add_executor_job(
+            lambda: self._client.set_sync(fn, domain, body, timeout=timeout)
+        )
+        if not sent:
+            return False
+        if ret is None:
+            # 无应答：读一次状态探测链路
+            probe_fn, probe_pos = (probe or {}).get("fn"), (probe or {}).get("pos")
+            alive = True
+            if probe_fn:
+                r = await self.hass.async_add_executor_job(
+                    lambda: self._client.ac_get(probe_fn, probe_pos, timeout=1.2)
+                )
+                alive = r is not None
+            if not alive:
+                self._degraded_until = time.time() + 120
+                _LOGGER.info("IM 车机无应答（疑似休眠/离网），120 秒内控制走云端备份")
+                self._notify()
+                return False
+            ret = 0
+        ok = ret == 0
+        if ok:
+            self.last_via = "mqtt"
+        else:
+            _LOGGER.debug("IM MQTT 指令被拒(%s ret=%s)", fn, ret)
+        return ok
+
+    async def _send_cloud(self, chain: list[tuple[bool, str, str]]) -> dict | None:
+        client = self.store.get("client")
+        if not client:
+            return None
+        try:
+            r = await self.hass.async_add_executor_job(
+                client.control_chain, self.vin, chain
+            )
+            self.last_via = "cloud"
+            self.store["last_control"] = {
+                "command": chain[0][1],
+                "value": chain[0][2],
+                **r,
+            }
+            return r
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.warning("云端控制失败: %s", e)
+            return None
+
+    async def async_ac_set_temperature(self, zone: str, temp: float, dual: bool = True) -> bool:
+        """双链路：MQTT 主、云端备（仅主驾区，云端 RMT_AC 作用于主驾温区）。"""
+        pos = AC_POS[zone]
+        value = f"{temp:.1f}"
+        ok = await self._send_mqtt(
+            "setTemperature",
+            "aircondition",
+            {"method": "POST", "value": value, "position": pos},
+            probe={"fn": "getTemperature", "pos": pos},
+        )
+        if ok:
+            self.ac[zone]["temp"] = temp
+            self._notify()
+            return True
+        if dual and zone == "left":
+            r = await self._send_cloud([(True, "RMT_AC", AC_SET_TEMP.format(temp=int(temp)))])
+            if r is not None:
+                self.ac[zone]["temp"] = temp
+                self._notify()
+                return True
+        return False
+
+    async def async_ac_set_power(self, on: bool, temp: float | None = None) -> bool:
+        ok = await self._send_mqtt(
+            "setACStatus",
+            "aircondition",
+            {"method": "POST", "value": "on" if on else "off"},
+            probe={"fn": "getACStatus"},
+        )
+        if not ok:
+            if on:
+                r = await self._send_cloud(
+                    [(True, "RMT_AC", AC_ON.format(temp=int(temp or 24)))]
+                )
+            else:
+                r = await self._send_cloud([(True, "RMT_AC", AC_OFF)])
+            ok = r is not None
+        if ok:
+            self.ac_power = on
+            self._notify()
+        return ok
+
+    async def async_ac_set_auto(self, zone: str, on: bool) -> bool:
+        pos = "09" if zone == "rear" else "0"
+        val = "on" if on else "off"
+        if zone == "rear":
+            # 后排 AUTO 开关实测（2026-12-07 手机 cockpitbuddy 抓包）走 acPowerStatus，
+            # 不是 setAUTOStatus（后者车端静默接受但不生效）。关→风量变 0，开→风量变 Auto。
+            fn = "acPowerStatus"
+        else:
+            # 前排 AUTO 无实测样本，保留原 setAUTOStatus
+            fn = "setAUTOStatus"
+        ok = await self._send_mqtt(
+            fn,
+            "aircondition",
+            {"method": "POST", "value": val, "position": pos},
+            probe={"fn": "getAUTOStatus", "pos": pos},
+        )
+        if ok:
+            self.ac[zone]["auto"] = on
+            if zone != "rear":
+                self.ac["left"]["auto"] = on
+                self.ac["right"]["auto"] = on
+            self._notify()
+        return ok
+
+    async def async_ac_set_fan(self, zone: str, value: str) -> bool:
+        if zone == "rear":
+            ok = await self._send_mqtt(
+                "acVolumeRear",
+                "aircondition",
+                {"method": "POST", "value": value, "position": "09"},
+            )
+        else:
+            # 前排风机共用：pos 固定 0（pos=1 车端不支持）
+            ok = await self._send_mqtt(
+                "setWindSize",
+                "aircondition",
+                {"method": "POST", "value": value, "position": "0"},
+            )
+        if ok:
+            self.ac["left"]["fan"] = value
+            if zone != "rear":
+                self.ac["right"]["fan"] = value
+            else:
+                self.ac["rear"]["fan"] = value
+            self._notify()
+        return ok
+
+    async def async_seat_set(self, seat: str, kind: str, level: str, dual: bool = True) -> bool:
+        """level: off/low/mid/high；MQTT 主，云端备（三排无云端）。"""
+        pos = SEAT_POS[seat]
+        fn = "setSeatHeat" if kind == "heat" else "setSeatVentilation"
+        ok = await self._send_mqtt(
+            fn,
+            "seat",
+            {"method": "POST", "value": level, "position": pos},
+            probe={"fn": "getSeatHeat", "pos": pos},
+        )
+        if not ok and dual and seat in CLOUD_SEAT:
+            lv = CLOUD_SEAT_LEVEL.get(level, 0)
+            cmd = "1" if kind == "heat" else "2"
+            chain = [(True, SEAT_HEATING_CMD if kind == "heat" else SEAT_VENT_CMD,
+                      f"{lv}:{CLOUD_SEAT[seat]}")]
+            r = await self._send_cloud(chain)
+            ok = r is not None
+        if ok:
+            self.seats[seat][kind] = level
+            self._notify()
+        return ok
+
+    # ---- 音乐 ----
+    async def async_music_control(self, action: str) -> bool:
+        ok = await self._send_mqtt(
+            "playControl", "music", {"method": "GET", "action": action}, timeout=1.5
+        )
+        if ok:
+            if action == "resume":
+                self.music["play_state"] = 2
+            elif action == "pause":
+                self.music["play_state"] = 3
+            self._notify()
+            r = await self.hass.async_add_executor_job(
+                lambda: self._client.request_sync(
+                    "currentSongChanged", "music", {"method": "GET"}, timeout=1.2
+                )
+            )
+            if r and isinstance(r.get("data"), dict):
+                ps = r["data"].get("playState")
+                if ps is not None:
+                    self.music["play_state"] = ps
+                    self._notify()
+        return ok
+
+    async def async_music_seek(self, position_s: int) -> bool:
+        ok = await self._send_mqtt(
+            "positionChanged",
+            "music",
+            {"method": "POST", "position": int(position_s)},
+            timeout=2,
+        )
+        if ok:
+            self.music["position_ms"] = int(position_s) * 1000
+            self._notify()
+        return ok
+
+    # ---- 遮阳帘 ----
+    async def async_shade_action(self, side: str, action: str) -> bool:
+        fn = "sunroofRearShade" if side == "rear" else "sunroofShade"
+        ok = await self._send_mqtt(fn, "carbody", {"method": "POST", "value": action})
+        if ok:
+            self.shade[side]["status"] = action
+            self._notify()
+        return ok
+
+    async def async_shade_pct(self, side: str) -> int | None:
+        fn = "sunroofRearPercentage" if side == "rear" else "sunroofPercentage"
+        r = await self.hass.async_add_executor_job(
+            lambda: self._client.request_sync(fn, "carbody", {"method": "GET"}, timeout=1.0)
+        )
+        if r and isinstance(r.get("data"), dict):
+            try:
+                pct = int(r["data"].get("value"))
+                self.shade[side]["pct"] = pct
+                return pct
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    async def async_shade_set_position(self, side: str, target: int) -> bool:
+        """闭环定位：开/关 + 高频查开度，到阈值发 Stop（过冲补偿 前排+4/后排+1）。"""
+        target = max(0, min(100, target))
+        cur = await self.async_shade_pct(side)
+        if cur is None:
+            return False
+        overshoot = 4 if side == "front" else 1
+        if target == cur:
+            return True
+        action = "AutoOpening" if target > cur else "AutoCloseing"
+        if not await self.async_shade_action(side, action):
+            return False
+        stop_at = target - overshoot if action == "AutoOpening" else target + overshoot
+        for _ in range(120):  # 最多 ~36s
+            await asyncio.sleep(0.3)
+            pct = await self.async_shade_pct(side)
+            if pct is None:
+                continue
+            if action == "AutoOpening" and pct >= max(stop_at, 1):
+                break
+            if action == "AutoCloseing" and pct <= max(stop_at, 0):
+                break
+        await self.async_shade_action(side, "Stop")
+        await asyncio.sleep(0.6)
+        await self.async_shade_pct(side)
+        self._notify()
+        return True

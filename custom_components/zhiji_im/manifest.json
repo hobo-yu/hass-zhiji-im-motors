@@ -1,0 +1,22 @@
+{
+  "domain": "zhiji_im",
+  "name": "智己汽车 (IM Motors)",
+  "categories": [
+    "vehicles_transport.cars_evs",
+    "presence_location.trackers",
+    "security_safety.locks_access"
+  ],
+  "codeowners": [
+    "@hobo-yu"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/hobo-yu/hass-zhiji-im",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/hobo-yu/hass-zhiji-im/issues",
+  "requirements": [
+    "paho-mqtt>=2.1.0"
+  ],
+  "version": "1.0.0"
+}

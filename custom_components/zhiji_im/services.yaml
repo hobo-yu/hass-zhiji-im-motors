@@ -1,0 +1,39 @@
+send_command:
+  name: 发送控车指令
+  description: 直接下发智己云控车指令（高级用法）。指令表见 README。
+  fields:
+    command_type:
+      name: 指令类型
+      description: 如 RMT_AC / RMT_SEAT / RMT_WINDOW / RMT_FRIDGE / RMT_LOCK_UNLOCK
+      required: true
+      example: RMT_AC
+      selector:
+        text:
+    value:
+      name: 指令值
+      description: 如 "2:30:25"（开空调25°）/ "0"（关空调）/ "1:8:12.0"（冰箱开8°12小时）
+      required: true
+      example: "2:30:25"
+      selector:
+        text:
+    use_control3:
+      name: 走 control3 通道
+      description: true=新通道(control3)，false=旧通道(v3 control)
+      required: false
+      default: true
+      selector:
+        boolean:
+    operate_device:
+      name: 设备标识
+      description: watch（手表token）/ ANDROID（官方App token）
+      required: false
+      default: watch
+      selector:
+        text:
+    wake_first:
+      name: 先唤醒车辆
+      description: 发指令前先调用 udp/wakeup 唤醒 TBox（车深睡时建议开启）
+      required: false
+      default: true
+      selector:
+        boolean:

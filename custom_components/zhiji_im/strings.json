@@ -1,0 +1,133 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add an IM Motors account",
+        "description": "Choose how to sign in. \"Scan a QR code in the IM Motors app\" registers an independent session; \"Phone + SMS code\" is the easiest (note: it signs the IM Motors app out, so you will need to sign in again); you can also paste a token manually. After signing in, all vehicles on the account are listed for selection — one entry can manage multiple vehicles.\n\n**Do not delete the `HomeAssistant` device from the \"Smart devices (watch)\" list in the IM Motors app.** It is the bound device this integration uses to renew the token automatically. If it is deleted, the token can no longer renew itself once it expires, and the integration will ask you to re-authenticate — just run re-authentication again from Repairs; you do not need to delete and re-add the integration.",
+        "data": {
+          "mode": "Sign-in method"
+        }
+      },
+      "bind_wait": {
+        "title": "Waiting for QR scan in the IM Motors app",
+        "description": "![IM Motors binding QR code]({qr_url})\n\nOpen the **IM Motors app**, scan the QR code above and confirm in the app. Binding code: `{code}` (valid for {duration} seconds).\n\nIf the image does not appear, copy the link below into your phone browser:\n\n```\n{bind_url}\n```\n\n**Device name you will see in the app**: `HomeAssistant` on first setup, or `HA-TmpBind` (a temporary device) during re-authentication. That is expected — after verification the integration deletes the temporary device and rebinds your original `HomeAssistant`.\n\n**After confirming in the app**, click Submit below.\n\n**Want a different sign-in method? Tick “Go back” below, then click Submit.**",
+        "data": {
+          "go_back": "← Go back and choose another sign-in method"
+        }
+      },
+      "bind_vin": {
+        "title": "Vehicle identification number",
+        "description": "Binding successful (account {account_id}). Enter the VIN of the vehicle to control (17-character VIN, shown on the vehicle details page in the app).",
+        "data": {
+          "vin": "VIN",
+          "scan_interval": "Polling interval (seconds)"
+        }
+      },
+      "token": {
+        "title": "Enter a token manually",
+        "description": "Paste the accessToken captured from network traffic (IM Motors app or other channel). Account information is read from the token automatically — no manual input required.",
+        "data": {
+          "token": "Access token",
+          "vin": "VIN",
+          "scan_interval": "Polling interval (seconds)",
+          "go_back": "← Go back and choose another sign-in method"
+        }
+      },
+      "local": {
+        "title": "Vehicle head unit found (LAN direct)",
+        "description": "**Discovery result**: {found} ({count} found)\n\nSet the MQTT host to the head unit IP (e.g. 192.168.1.50, or 192.168.100.1 on the hotspot). When set, MQTT becomes the primary channel (millisecond latency) with automatic fallback to the cloud; **leave empty to use the cloud only**.\n\nThe VIN defaults to the vehicle selected in the previous step. For a multi-vehicle entry, all vehicles share one MQTT host (usually leaving it empty is safer).",
+        "data": {
+          "vin": "VIN",
+          "mqtt_host": "Head unit MQTT IP (empty = cloud only)"
+        }
+      },
+      "phone": {
+        "title": "Phone sign-in",
+        "description": "Enter the phone number registered to your IM Motors account. An SMS verification code will be sent.\n\n**Note: signing in with a phone number takes over the IM Motors app session — the app will be signed out and you will need to sign in again.**",
+        "data": {
+          "phone": "Phone number (11 digits)",
+          "go_back": "← Go back and choose another sign-in method"
+        }
+      },
+      "phone_captcha": {
+        "title": "Image verification code",
+        "description": "Human verification is required by the cloud service. ![captcha]({captcha_url})\n\nEnter the characters shown above (case-insensitive).",
+        "data": {
+          "captcha": "Image verification code",
+          "go_back": "← Go back and choose another sign-in method"
+        }
+      },
+      "phone_code": {
+        "title": "SMS verification code",
+        "description": "A verification code has been sent to {phone}. Enter the SMS code you received.",
+        "data": {
+          "sms_code": "SMS verification code",
+          "go_back": "← Go back and choose another sign-in method"
+        }
+      },
+      "select_vehicles": {
+        "title": "Select vehicles",
+        "description": "Found {count} vehicle(s) on this account. Select the vehicles this entry should manage (multiple allowed — each vehicle becomes a separate device under this entry).",
+        "data": {
+          "vehicles": "Vehicles (multi-select)"
+        }
+      },
+      "reauth": {
+        "title": "Reauthorize IM Motors",
+        "description": "Your session has expired. Choose a way to sign in again. QR sign-in uses a temporary device (shown as `HA-TmpBind` in the app) to take over the session, then rebinds the original device once the account is verified. Phone and manual token are checked against the original account first.",
+        "data": {
+          "mode": "Sign-in method"
+        }
+      }
+    },
+    "error": {
+      "waiting": "Not confirmed yet. Scan the QR code with the official app, tap Confirm in the app, then click Submit here.",
+      "auth_failed": "Token is invalid or expired (22061). Please obtain a new one.",
+      "connect_failed": "Cannot reach the IM Motors cloud or verification failed. Check your network and input.",
+      "bind_failed": "Failed to request a binding code. Please try again later.",
+      "code_refreshed": "The binding code expired or was refreshed and a new QR code has been generated. Scan the new code with the official IM Motors app right away, confirm in the app, then come back and click Submit. The old code is void — do not scan it.",
+      "invalid_phone": "Invalid phone number format (11 digits expected).",
+      "sms_send_failed": "Failed to send the SMS. Check the phone number or try again later.",
+      "captcha_failed": "Failed to fetch the image verification code. Please try again.",
+      "captcha_required": "Please enter the image verification code.",
+      "captcha_wrong": "Incorrect image verification code. Please try again.",
+      "sms_code_required": "Please enter the SMS verification code.",
+      "login_failed": "Sign-in failed: the SMS code is wrong or expired. Go back and resend it.",
+      "no_vehicle_selected": "Please select at least one vehicle.",
+      "account_mismatch": "The signed-in account does not match the original account. Please sign in with the original account (the original device was not modified).",
+      "rebind_failed": "Failed to rebind the original device. Please try again.",
+      "token_required": "Please paste the accessToken.",
+      "vin_required": "Please enter the VIN (17-character frame number)."
+    },
+    "abort": {
+      "reauth_successful": "Reauthorization successful. The new token has been written to the existing configuration; entities and history are unchanged.",
+      "reauth_entry_missing": "The configuration entry to reauthenticate was not found. Please add the integration again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Update configuration",
+        "description": "Step 1: choose the ESPHome devices to bridge (e.g. the charge-port door controller); the next steps let you pick entities and rename them. If none is selected, ESPHome is not bridged (previously created proxies will be removed).",
+        "data": {
+          "token": "Access token (update here when it expires)",
+          "scan_interval": "Polling interval (seconds)",
+          "esphome_devices": "ESPHome devices (multi-select)",
+          "mqtt_host": "Head unit MQTT IP (empty = cloud only)"
+        }
+      },
+      "entities": {
+        "title": "Select ESPHome entities",
+        "description": "Step 2: pick from the {count} candidate entities of the selected devices (switch/button/sensor/binary sensor/cover/light/select/number supported).",
+        "data": {
+          "esphome_entities": "Entities to bridge (multi-select)"
+        }
+      },
+      "rename": {
+        "title": "Rename entities (optional)",
+        "description": "Step 3: set display names for the {count} selected entities (the field label is the source entity_id). **Leave blank and click next to keep the default name (source entity name)**.",
+        "data": {}
+      }
+    }
+  }
+}

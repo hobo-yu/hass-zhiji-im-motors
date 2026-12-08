@@ -1,0 +1,133 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "新增智己汽車",
+        "description": "選擇登入方式。「在智己汽車 App 內掃碼」註冊為獨立會話；「手機號+簡訊驗證碼」最方便（注意：會使智己汽車 App 登出，需重新登入 App）；也可手動貼上 Token。登入後會列出帳號下所有車供勾選，一個項目可管理多輛車。\n\n**請勿在智己汽車 App 的「智慧裝置（手錶）」管理清單中刪除 `HomeAssistant` 裝置**。它是本整合用於自動續期的綁定裝置；一旦刪除，token 到期後將無法自動續期，整合會提示「重新認證」——在「修復」裡重走一次重新認證即可恢復，不用刪除設定項目。",
+        "data": {
+          "mode": "登入方式"
+        }
+      },
+      "bind_wait": {
+        "title": "等待在智己汽車 App 內掃碼確認",
+        "description": "![智己綁定 QR Code]({qr_url})\n\n開啟**智己汽車 App**，掃描上方 QR Code 並在 App 裡點確認。綁定碼：`{code}`（有效 {duration} 秒）。\n\n如果圖片沒有顯示，可將下方連結複製到手機瀏覽器開啟：\n\n```\n{bind_url}\n```\n\n**掃碼後 App 裡顯示的裝置名**：首次新增是 `HomeAssistant`；重新認證時是 `HA-TmpBind`（臨時裝置），這是正常的——驗證通過後整合會自動刪掉臨時裝置，並把原本的 `HomeAssistant` 重新綁上。\n\n**在 App 裡確認完成後**，再點擊下方「提交」。\n\n**想換一種認證方式？勾選下面的「返回上一步」，再點「提交」。**",
+        "data": {
+          "go_back": "← 返回上一步，換一種認證方式"
+        }
+      },
+      "bind_vin": {
+        "title": "填寫車架號",
+        "description": "綁定成功（帳號 {account_id}）。請輸入要控制的車輛 VIN（17 位車架號，App 車輛詳情頁可見）。",
+        "data": {
+          "vin": "VIN 車架號",
+          "scan_interval": "狀態輪詢間隔（秒）"
+        }
+      },
+      "token": {
+        "title": "手動填寫 Token",
+        "description": "貼上抓包取得的 accessToken（智己汽車 App 或其他通道均可）。帳號資訊將依 token 自動取得，無需手動填寫。",
+        "data": {
+          "token": "AccessToken",
+          "vin": "VIN 車架號",
+          "scan_interval": "狀態輪詢間隔（秒）",
+          "go_back": "← 返回上一步，換一種認證方式"
+        }
+      },
+      "local": {
+        "title": "發現車機（區域網路直連）",
+        "description": "**自動發現結果**：{found}（共 {count} 台）\n\nMQTT 主機填車機 IP（如 192.168.1.50 或熱點 192.168.100.1）。填寫後 MQTT 為主鏈路（毫秒級），雲端為備援自動切換；**留空則只用雲端**。\n\nVIN 預設沿用上一步勾選的車輛。多車項目下 MQTT 主機對所有車共用一個（通常留空走雲端較穩妥）。",
+        "data": {
+          "vin": "VIN 車架號",
+          "mqtt_host": "車機 MQTT IP（留空=僅雲端）"
+        }
+      },
+      "phone": {
+        "title": "手機號登入",
+        "description": "輸入註冊智己帳號的手機號，將傳送簡訊驗證碼。\n\n**注意：用手機號登入會取代智己汽車 App 的登入狀態——App 端會被登出，需要重新登入。**",
+        "data": {
+          "phone": "手機號（11 位）",
+          "go_back": "← 返回上一步，換一種認證方式"
+        }
+      },
+      "phone_captcha": {
+        "title": "圖形驗證碼",
+        "description": "雲端要求人機驗證。![驗證碼]({captcha_url})\n\n請輸入上圖字元（不分大小寫）。",
+        "data": {
+          "captcha": "圖形驗證碼",
+          "go_back": "← 返回上一步，換一種認證方式"
+        }
+      },
+      "phone_code": {
+        "title": "簡訊驗證碼",
+        "description": "驗證碼已傳送到手機號 {phone}。請輸入收到的簡訊驗證碼。",
+        "data": {
+          "sms_code": "簡訊驗證碼",
+          "go_back": "← 返回上一步，換一種認證方式"
+        }
+      },
+      "select_vehicles": {
+        "title": "選擇車輛",
+        "description": "帳號下共發現 {count} 輛車。勾選本項目要管理的車輛（可多選，一個項目下會出現多台裝置）。",
+        "data": {
+          "vehicles": "車輛（可多選）"
+        }
+      },
+      "reauth": {
+        "title": "重新授權智己汽車",
+        "description": "登入已過期，請選擇一種方式重新登入。掃碼會用一個臨時裝置承接（App 裡顯示 `HA-TmpBind`），驗證為原帳號後自動換綁回原裝置；手機號和手動 Token 會先校驗帳號再更新。",
+        "data": {
+          "mode": "登入方式"
+        }
+      }
+    },
+    "error": {
+      "waiting": "尚未確認。請用官方 App 掃碼後在 App 內點擊確認，然後再點「提交」。",
+      "auth_failed": "Token 無效或已失效（22061）。請重新取得。",
+      "connect_failed": "無法連線智己雲或校驗失敗，請檢查網路與輸入。",
+      "bind_failed": "申請綁定碼失敗，請稍後重試。",
+      "code_refreshed": "綁定碼已過期或已重新整理，已自動產生新 QR Code。請立即用智己官方 App 掃新碼，在 App 裡確認後，再回到這裡點「提交」。舊碼已作廢，不要再掃舊碼。",
+      "invalid_phone": "手機號格式不正確（應為 11 位數字）。",
+      "sms_send_failed": "傳送簡訊失敗，請檢查手機號或稍後重試。",
+      "captcha_failed": "取得圖形驗證碼失敗，請重試。",
+      "captcha_required": "請輸入圖形驗證碼。",
+      "captcha_wrong": "圖形驗證碼不正確，請重新輸入。",
+      "sms_code_required": "請輸入簡訊驗證碼。",
+      "login_failed": "登入失敗：簡訊驗證碼錯誤或已過期，請返回重新傳送。",
+      "no_vehicle_selected": "請至少選擇一輛車。",
+      "account_mismatch": "登入帳號與原帳號不一致，請用原帳號重新登入（未改動原裝置）",
+      "rebind_failed": "原裝置重新綁定失敗，請重試",
+      "token_required": "請貼上 accessToken。",
+      "vin_required": "請輸入 VIN（17 位車架號）。"
+    },
+    "abort": {
+      "reauth_successful": "重新綁定成功，新 token 已寫入原設定，實體與歷史資料保持不變。",
+      "reauth_entry_missing": "找不到需要重新認證的設定項目，請重新新增整合。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "更新設定",
+        "description": "第一步：先選擇要接入的 ESPHome 裝置（如充電口小門控制器），下一步再選實體並重新命名。不選裝置則不接入 ESPHome（已建立的代理會被清理）。",
+        "data": {
+          "token": "AccessToken（token 失效時在此更新）",
+          "scan_interval": "狀態輪詢間隔（秒）",
+          "esphome_devices": "ESPHome 裝置（可多選）",
+          "mqtt_host": "車機 MQTT IP（留空=僅雲端）"
+        }
+      },
+      "entities": {
+        "title": "選擇 ESPHome 實體",
+        "description": "第二步：從所選裝置的 {count} 個候選實體中挑選要掛到智己裝置下的（支援 開關/按鈕/感測器/二值感測器/窗簾/燈/選項/數值）。",
+        "data": {
+          "esphome_entities": "要接入的實體（可多選下拉）"
+        }
+      },
+      "rename": {
+        "title": "實體重新命名（可選）",
+        "description": "第三步：為選中的 {count} 個實體設定顯示名稱（輸入框標題即來源 entity_id）。**留空直接點下一步則使用預設名稱（來源實體名）**。",
+        "data": {}
+      }
+    }
+  }
+}
