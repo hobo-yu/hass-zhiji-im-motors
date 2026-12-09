@@ -4,7 +4,9 @@
 - 管理 ImMqttClient 生命周期；
 - 周期轮询车机本地状态（空调/座椅/遮阳帘/音乐/导航）写入缓存；
 - 订阅推送（导航/音乐进度/遮阳帘状态等）实时更新缓存；
-- 控制指令：MQTT 在线走 MQTT（毫秒级），离线/超时自动回落云端 control3。
+- 控制指令：MQTT 在线走 MQTT（毫秒级）；座椅等支持云端的指令可回落 control3。
+  空调在车辆下电且 MQTT 断开时，主驾基础开关/设温回落云端 RMT_AC；
+  车辆启动时云端不能切实控车，因此不使用云端兜底。
 
 所有实体通过 add_listener 注册回调，缓存变化即刷新状态。
 """
@@ -18,7 +20,6 @@ from typing import Any, Callable
 from .const import (
     AC_OFF,
     AC_ON,
-    AC_SET_TEMP,
     MASSAGE_POS,
     SEAT_BITMASK,
     SEAT_HEATING_CMD,
@@ -124,7 +125,12 @@ class ImLink:
             "front": {"pct": None, "status": None},
             "rear": {"pct": None, "status": None},
         }
-        self.navi: dict = {"status": None, "guide": None, "updated": None}
+        self.navi: dict = {
+            "status": None,
+            "guide": None,
+            "destination": None,
+            "updated": None,
+        }
         # ---- 座椅按摩（四座）：on=总开关，body=部位，mode=模式，strength=力度，stone=热石 ----
         self.massage: dict[str, dict] = {
             s: {"on": None, "body": None, "mode": None, "strength": None, "stone": None}
@@ -136,7 +142,7 @@ class ImLink:
         self.accel: dict = {"x": None, "y": None, "updated": None}
         self.volume: dict = {"level": None, "muted": None, "min": None, "max": None, "updated": None}
         self.veh_mode: dict = {"super_eco": None, "updated": None}
-        self.lyric: dict = {"text": None, "updated": None}
+        self.lyric: dict = {"text": None, "audio_id": None, "updated": None}
         self.last_via: str | None = None  # 最近一次控制链路 mqtt/cloud
         self._degraded_until = 0.0  # 指令失败后短期降级（车机睡眠时避免每条指令都等超时）
         self._last_probe = 0.0  # 上次地址探测时间
@@ -223,6 +229,24 @@ class ImLink:
     def mac(self) -> str:
         return self._client.mac
 
+    @property
+    def usage_mode(self) -> int | None:
+        """当前整车使用模式：1=下电，2=预约/整备，3=启动。"""
+        coordinator = self.store.get("coordinator")
+        data = getattr(coordinator, "data", None) or {}
+        cat = data.get("category") or {}
+        basic = cat.get("basic") or {}
+        value = basic.get("usgMd", cat.get("usgMd"))
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def cloud_ac_available(self) -> bool:
+        """云端远程空调仅在车辆下电/整备时可用。"""
+        return self.usage_mode in (1, 2)
+
     # ---------- 监听 ----------
     def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(cb)
@@ -278,7 +302,7 @@ class ImLink:
                 changed = True
             elif fn == "navigationStatus":
                 self.navi["status"] = payload.get("naviStatus") or self.navi["status"]
-                self.navi["guide"] = payload
+                self.navi["updated"] = time.time()
                 changed = True
             elif fn in ("sunroofShade", "sunroofRearShade", "sunroofPercentage", "sunroofRearPercentage"):
                 side = "rear" if "Rear" in fn else "front"
@@ -324,6 +348,7 @@ class ImLink:
                 txt = payload.get("lyric") or payload.get("value")
                 if isinstance(txt, str):
                     self.lyric["text"] = txt
+                    self.lyric["audio_id"] = payload.get("audioId")
                     self.lyric["updated"] = time.time()
                     changed = True
             elif fn in ("seatMassageSwitch", "heatStoneMassage"):
@@ -359,6 +384,15 @@ class ImLink:
                 if self.music.get(dst) != payload[src]:
                     self.music[dst] = payload[src]
                     changed = True
+        # 切歌后旧歌词立即失效，等新歌曲的 currentSongLyric 到达再显示，
+        # 避免把上一首歌的整首歌词配到新封面上。
+        new_audio_id = payload.get("audioId")
+        if new_audio_id is not None and str(new_audio_id) != str(self.lyric.get("audio_id")):
+            if self.lyric.get("text") is not None:
+                self.lyric["text"] = None
+                self.lyric["audio_id"] = None
+                self.lyric["updated"] = time.time()
+                changed = True
         # 歌手：singer 是 [{"id":..,"name":..}]，也可能直接给字符串
         singer = payload.get("singer")
         if singer is not None:
@@ -538,12 +572,18 @@ class ImLink:
         r = c.request_sync("navigationStatus", "navigation", {"method": "get"}, timeout=1.0)
         if r and isinstance(r.get("data"), dict):
             out["navi"] = r["data"]
+        # destinationInfo 必须用大写 GET：小写会被车端路由到错误的 getter。
+        # 返回 totalDist / remainDist / remainRouteTime / arrivalTime / poi。
+        r = c.request_sync("destinationInfo", "navigation", {"method": "GET"}, timeout=1.0)
+        if r and isinstance(r.get("data"), dict):
+            out["destination"] = r["data"]
         # 歌词（当前播放曲目）
         r = c.request_sync("currentSongLyric", "music", {"method": "get"}, timeout=0.8)
         if r and isinstance(r.get("data"), dict):
             txt = r["data"].get("lyric") or r["data"].get("value")
             if isinstance(txt, str):
                 out["lyric"] = txt
+                out["lyric_audio_id"] = r["data"].get("audioId")
         # 车机实时数据：X/Y 加速度、音量、超级节能
         for fn, key in (("getAccelerationValueWithX", "acc_x"), ("getAccelerationValueWithY", "acc_y")):
             r = c.request_sync(fn, "vehicleinfo", {"method": "get"}, timeout=0.8)
@@ -642,6 +682,16 @@ class ImLink:
         navi = out.get("navi")
         if isinstance(navi, dict) and navi.get("naviStatus"):
             self.navi["status"] = navi["naviStatus"]
+            self.navi["updated"] = time.time()
+        destination = out.get("destination")
+        if isinstance(destination, dict) and destination:
+            self.navi["destination"] = destination
+            self.navi["updated"] = time.time()
+        if str(self.navi.get("status") or "").lower() in (
+            "nonavi", "no_navi", "not_navigating", "idle", "0",
+        ):
+            self.navi["guide"] = None
+            self.navi["destination"] = None
         # 按摩
         for seat in MASSAGE_POS:
             m = self.massage[seat]
@@ -677,6 +727,7 @@ class ImLink:
             self.veh_mode["updated"] = time.time()
         if out.get("lyric") is not None:
             self.lyric["text"] = out["lyric"]
+            self.lyric["audio_id"] = out.get("lyric_audio_id")
             self.lyric["updated"] = time.time()
 
     # ---------- 控制（MQTT 主 / 云端备） ----------
@@ -741,8 +792,30 @@ class ImLink:
             _LOGGER.warning("云端控制失败: %s", e)
             return None
 
+    async def async_ac_cloud_send(self, value: str) -> bool:
+        """下发云端 RMT_AC，仅允许下电/整备状态使用。"""
+        if not self.cloud_ac_available:
+            return False
+        r = await self._send_cloud([(True, "RMT_AC", value)])
+        if not r:
+            return False
+        if r.get("pending"):
+            return True
+        rc = str((r.get("result") or {}).get("resultCode") or "")
+        return rc in ("200", "0")
+
+    async def async_ac_cloud_set_temperature(self, temp: float) -> bool:
+        """熄火远程开机并设温（RMT_AC 2:30:{temp}）。"""
+        return await self.async_ac_cloud_send(AC_ON.format(temp=int(temp)))
+
+    async def async_ac_cloud_set_power(self, on: bool, temp: float | None = None) -> bool:
+        """熄火远程空调开关；开启时同时设置目标温度。"""
+        if not on:
+            return await self.async_ac_cloud_send(AC_OFF)
+        return await self.async_ac_cloud_send(AC_ON.format(temp=int(temp or 24)))
+
     async def async_ac_set_temperature(self, zone: str, temp: float, dual: bool = True) -> bool:
-        """双链路：MQTT 主、云端备（仅主驾区，云端 RMT_AC 作用于主驾温区）。"""
+        """MQTT 设温；主驾区在熄火且 MQTT 断链时可回落云端。"""
         pos = AC_POS[zone]
         value = f"{temp:.1f}"
         ok = await self._send_mqtt(
@@ -755,13 +828,12 @@ class ImLink:
             self.ac[zone]["temp"] = temp
             self._notify()
             return True
-        if dual and zone == "left":
-            r = await self._send_cloud([(True, "RMT_AC", AC_SET_TEMP.format(temp=int(temp)))])
-            if r is not None:
+        if dual and zone == "left" and self.cloud_ac_available:
+            ok = await self.async_ac_cloud_set_temperature(temp)
+            if ok:
                 self.ac[zone]["temp"] = temp
                 self._notify()
-                return True
-        return False
+        return ok
 
     async def async_ac_set_power(self, on: bool, temp: float | None = None) -> bool:
         ok = await self._send_mqtt(
@@ -770,14 +842,8 @@ class ImLink:
             {"method": "POST", "value": "on" if on else "off"},
             probe={"fn": "getACStatus"},
         )
-        if not ok:
-            if on:
-                r = await self._send_cloud(
-                    [(True, "RMT_AC", AC_ON.format(temp=int(temp or 24)))]
-                )
-            else:
-                r = await self._send_cloud([(True, "RMT_AC", AC_OFF)])
-            ok = r is not None
+        if not ok and self.cloud_ac_available:
+            ok = await self.async_ac_cloud_set_power(on, temp)
         if ok:
             self.ac_power = on
             self._notify()

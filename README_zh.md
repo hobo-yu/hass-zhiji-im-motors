@@ -45,7 +45,7 @@
 | sensor         | 音量                         | 车机 MQTT，实测车型范围 0–39                           |
 | sensor         | 当前歌词                      | 车机 MQTT，按播放进度取当前行（仅播放中可用）                     |
 | binary_sensor  | 超级节能                      | 车机 MQTT                                       |
-| binary_sensor  | 四车门、机舱盖、后备箱、充电口盖、V2L 放电    | 开 / 关两态                                       |
+| binary_sensor  | 四车门、机舱盖、后备箱、慢充枪、快充枪、直流快充中 | 开 / 关两态；快充枪在停止充电仍插枪（状态 8）或快充中（状态 10）时为开    |
 | service        | `zhiji_im.send_command`    | 高级用法：直接下发任意控车指令                               |
 
 ## 安装

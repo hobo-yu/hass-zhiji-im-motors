@@ -120,7 +120,7 @@ class ChargingLimitNumber(ZhijiNumberBase):
     _attr_native_step = 1
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_mode = NumberMode.BOX
-    _attr_icon = "mdi:battery-charging-medium"
+    _attr_icon = "mdi:current-ac"
 
     def __init__(self, store: dict):
         super().__init__(store, "充电限值", "charge_limit")

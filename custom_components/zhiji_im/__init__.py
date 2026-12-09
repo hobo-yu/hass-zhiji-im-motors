@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from . import tmp_devices
 from .api import IMCloudClient, IMCloudError
 from .proxy import cleanup_removed_proxies, normalize_esphome_entities
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, OTA_STATUS_PROCESSING
+from .const import BMS_PUSH_ACTIVE_STATES, DEFAULT_SCAN_INTERVAL, DOMAIN, OTA_STATUS_PROCESSING
 from .mqtt_link import ImLink
 from .push import ZhijiPushClient
 
@@ -242,7 +242,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         pt = cat.get("powerTrain") or {}
         basic = cat.get("basic") or {}
         per = cat.get("period") or {}
-        charging = str(hb.get("bmsChargeStatus")) == "1" or bool(
+        try:
+            charge_status = int(hb.get("bmsChargeStatus"))
+        except (TypeError, ValueError):
+            charge_status = None
+        # 充电中或任一充电枪连接时保持 WebSocket；快充停止但仍插枪（8）
+        # 也继续盯住，便于及时捕获拔枪，而不是等 300s 慢速轮询。
+        charging = charge_status in BMS_PUSH_ACTIVE_STATES or bool(
             hb.get("bmsFastPlugOn") or hb.get("bmsSlowPlugOn")
         )
         running = basic.get("usgMd") == 3 or pt.get("remoteVehStartStatus") == 1

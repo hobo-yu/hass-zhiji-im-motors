@@ -184,13 +184,25 @@ class TailgateCover(CoordinatorEntity, CoverEntity):
             return None
 
     @property
+    def _car_started(self) -> bool:
+        basic = ((self.coordinator.data or {}).get("category") or {}).get("basic") or {}
+        return basic.get("usgMd") == 3
+
+    @property
     def available(self) -> bool:
         return self.coordinator.last_update_success and self._trunk_value is not None
+
+    @property
+    def supported_features(self) -> CoverEntityFeature:
+        # 车辆启动时保留状态展示，但隐藏开/关按钮；服务调用仍会给出明确错误。
+        return CoverEntityFeature(0) if self._car_started else self._attr_supported_features
 
     @property
     def extra_state_attributes(self) -> dict:
         return {
             "车端状态": self._trunk_value,
+            "控制可用": not self._car_started,
+            "不可用原因": "车辆已启动，远程尾门需下电" if self._car_started else None,
             "乐观窗口": (
                 "开" if self._optimistic_closed is False
                 else "关" if self._optimistic_closed is True else "-"
@@ -199,6 +211,12 @@ class TailgateCover(CoordinatorEntity, CoverEntity):
         }
 
     async def _send(self, value: str, optimistic_closed: bool) -> None:
+        if self._car_started:
+            raise HomeAssistantError(
+                "车辆已启动：远程尾门控制要求车辆下电（车端限制）。"
+                "请熄火后再操作。"
+            )
+
         def _do():
             return self._client.control(
                 self._vin, TAILGATE_CMD, value,

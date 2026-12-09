@@ -1,7 +1,8 @@
-"""二值传感器：四车门/机舱盖/后备箱（door 区块，0=关 1=开）、充电枪插入.
+"""二值传感器：四车门/机舱盖/后备箱（door 区块，0=关 1=开）、慢充枪插入、直流快充中.
 
 注：云端车门只有开/关两态，无开启幅度；油箱盖云端无状态字段。
-「充电枪」（device_class=plug）看 bmsChargeStatus，不看充电口小门开合。
+「慢充枪」（device_class=plug）看 bmsChargeStatus，不看充电口小门开合；
+状态 10 是直流快充中，不计入慢充枪插枪状态。
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .proxy import add_proxies, get_vehicle_stores
-from .const import DOMAIN, OTA_STATUS_PENDING
+from .const import BMS_DC_PLUGGED_STATES, BMS_SLOW_PLUGGED_STATES, DOMAIN, OTA_STATUS_PENDING
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,7 +34,8 @@ async def async_setup_entry(hass, entry, async_add):
             ZhijiBinarySensor(vstore, "机舱盖", "bonnetOpenStatus", BinarySensorDeviceClass.OPENING),
             ZhijiBinarySensor(vstore, "后备箱", "trunkOpenStatus", BinarySensorDeviceClass.OPENING),
             ChargeGunPlugBinarySensor(vstore),
-            V2LDischargeBinarySensor(vstore),
+            DCFastChargePlugBinarySensor(vstore),
+            DCFastChargeBinarySensor(vstore),
             DailySignPendingBinarySensor(vstore),
             OtaPendingBinarySensor(vstore),
         ]
@@ -88,20 +90,20 @@ class ZhijiBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
 
 class ChargeGunPlugBinarySensor(CoordinatorEntity, BinarySensorEntity):
-    """充电枪是否插入（device_class=plug，实体名称「充电枪」）。
+    """慢充枪是否插入（device_class=plug，实体名称「慢充枪」）。
 
     判定依据为充电状态码 bmsChargeStatus：
-      1 充电中 / 2 充电完成 / 3 涓流充电 / 7 静置放电(枪连) / 9 枪已连接未充电 → 枪已插
-      0 未充电 / 5 静置放电 → 未插枪
+      1 慢充中 / 2 充电完成 / 3 涓流充电 / 7 静置放电(枪连) / 9 枪已连接未充电 → 慢充枪已插
+      0 未充电 / 5 静置放电 / 10 直流快充中 → 慢充枪未插
     """
 
     _attr_has_entity_name = True
-    # 仅实体显示名改为「充电枪」；unique_id 保留原值，避免实体 ID / 历史 / 页面引用变化
-    _attr_name = "充电枪"
+    # 仅实体显示名改为「慢充枪」；unique_id 保留原值，避免实体 ID / 历史 / 页面引用变化
+    _attr_name = "慢充枪"
     _attr_device_class = BinarySensorDeviceClass.PLUG
 
-    # 枪连着的充电状态码
-    _PLUGGED_STATES = {1, 2, 3, 7, 9}
+    # 慢充枪连着的充电状态码；10=直流快充中，明确排除。
+    _PLUGGED_STATES = BMS_SLOW_PLUGGED_STATES
 
     def __init__(self, store: dict):
         super().__init__(store["coordinator"])
@@ -139,17 +141,21 @@ class ChargeGunPlugBinarySensor(CoordinatorEntity, BinarySensorEntity):
         return self.coordinator.last_update_success
 
 
-class V2LDischargeBinarySensor(CoordinatorEntity, BinarySensorEntity):
-    """V2L 对外放电中。2026-12-01 校正：原用 bmsChargeStatus==3 判断，
-    实测状态 3 其实是涓流充电（非放电）；真 V2L 放电看 bmsOfbdChrgrOtptVol/Crnt 输出。"""
+class DCFastChargeBinarySensor(CoordinatorEntity, BinarySensorEntity):
+    """直流快充中（bmsChargeStatus==10）。
+
+    旧版曾把 bmsOfbdChrgrOtptVol/Crnt 误判为 V2L 放电；
+    这两个字段实际是直流充电桩输出，因此这里改为按快充状态码判断。
+    """
 
     _attr_has_entity_name = True
-    _attr_name = "V2L放电"
+    _attr_name = "直流快充中"
     _attr_device_class = BinarySensorDeviceClass.POWER
-    _attr_icon = "mdi:power-plug-battery"
+    _attr_icon = "mdi:current-dc"
 
     def __init__(self, store: dict):
         super().__init__(store["coordinator"])
+        # 保留旧 unique_id，避免原 V2L 实体变成孤儿；显示名和语义已纠正。
         self._attr_unique_id = f"{store['vin']}_v2l_discharge"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, store["vin"])},
@@ -158,22 +164,59 @@ class V2LDischargeBinarySensor(CoordinatorEntity, BinarySensorEntity):
         )
 
     @property
-    def is_on(self) -> bool | None:
-        per = ((self.coordinator.data or {}).get("category") or {}).get("period") or {}
-        vol, crnt = per.get("bmsOfbdChrgrOtptVol"), per.get("bmsOfbdChrgrOtptCrnt")
-        if vol is None or crnt is None:
-            return None
+    def _status(self):
+        cat = (self.coordinator.data or {}).get("category") or {}
+        v = (cat.get("hvBattery") or {}).get("bmsChargeStatus")
+        if v is None:
+            v = (cat.get("period") or {}).get("bmsChargeStatus")
         try:
-            return abs(float(vol) * float(crnt)) > 100  # 输出功率 >0.1kW 视为真放电
+            return int(v) if v is not None else None
         except (TypeError, ValueError):
             return None
 
     @property
+    def is_on(self) -> bool | None:
+        status = self._status
+        return None if status is None else status == 10
+
+    @property
     def extra_state_attributes(self) -> dict:
-        per = ((self.coordinator.data or {}).get("category") or {}).get("period") or {}
+        cat = (self.coordinator.data or {}).get("category") or {}
+        per = cat.get("period") or {}
         return {
-            "输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
-            "输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+            "充电状态原始码": self._status,
+            "充电桩输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
+            "充电桩输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+        }
+
+
+class DCFastChargePlugBinarySensor(DCFastChargeBinarySensor):
+    """快充枪是否连接：8=停止充电仍插枪，10=快充中。
+
+    与“直流快充中”分开：前者回答有没有插枪，后者回答是否正在充电。
+    """
+
+    _attr_name = "快充枪"
+    _attr_device_class = BinarySensorDeviceClass.PLUG
+    _attr_icon = "mdi:ev-plug-ccs2"
+
+    def __init__(self, store: dict):
+        super().__init__(store)
+        self._attr_unique_id = f"{store['vin']}_dc_fast_charge_plug"
+
+    @property
+    def is_on(self) -> bool | None:
+        status = self._status
+        return None if status is None else status in BMS_DC_PLUGGED_STATES
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        cat = (self.coordinator.data or {}).get("category") or {}
+        hb = cat.get("hvBattery") or {}
+        return {
+            "充电状态原始码": self._status,
+            "停止原因原始码": hb.get("bmsChrgSpRsn"),
+            "判定依据": "实测 8=停止充电仍插枪，10=快充中；其他状态待补充",
         }
 
 

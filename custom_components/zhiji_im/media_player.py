@@ -85,6 +85,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add) -> None:
 class ZhijiMediaPlayer(MediaPlayerEntity):
     _attr_has_entity_name = True
     _attr_name = "车机音乐"
+    _unrecorded_attributes = frozenset({"歌词全文"})
     _attr_supported_features = (
         MediaPlayerEntityFeature.PLAY
         | MediaPlayerEntityFeature.PAUSE
@@ -236,8 +237,17 @@ class ZhijiMediaPlayer(MediaPlayerEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
+        lyric_audio_id = self._link.lyric.get("audio_id")
+        audio_id = self._link.music.get("audio_id")
+        lyric_matches = (
+            not lyric_audio_id
+            or not audio_id
+            or str(lyric_audio_id) == str(audio_id)
+        )
         return {
-            "audioId": self._link.music.get("audio_id"),
+            "audioId": audio_id,
+            "歌词全文": self._link.lyric.get("text") if lyric_matches else None,
+            "歌词音频ID": lyric_audio_id,
             "车端播放状态码": self._link.music.get("play_state"),
             "车端状态描述": PLAY_STATE_DESC.get(
                 self._link.music.get("play_state")

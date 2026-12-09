@@ -19,6 +19,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .proxy import add_proxies, get_vehicle_stores
 from .const import (
+    BMS_SLOW_PLUGGED_STATES,
     BOOKING_CMD,
     BOOKING_VALUE_OFF,
     BOOKING_VALUE_ON,
@@ -300,10 +301,10 @@ class SteeringWheelHeatSwitch(ZhijiControlSwitchBase):
 class ChargeStartStopSwitch(ZhijiControlSwitchBase):
     """立即充电/停止充电开关（原车辆首页两个按钮）。
 
-    is_on = bmsChargeStatus==1（充电中）；枪未连接时开关不可用。
+    is_on = bmsChargeStatus==1（慢充中）；仅慢充枪连接时可用，直流快充中不可用。
     """
 
-    _attr_icon = "mdi:battery-charging"
+    _attr_icon = "mdi:current-ac"
 
     def __init__(self, store: dict):
         super().__init__(store, "立即充电", "charge_start_stop")
@@ -322,13 +323,15 @@ class ChargeStartStopSwitch(ZhijiControlSwitchBase):
         if not self.coordinator.last_update_success:
             return False
         hb = self._hb
-        # v6 车况（LS9 实测）没有 bmsFastPlugOn/bmsSlowPlugOn 字段，
-        # 插枪状态由 bmsChargeStatus 推断：1=充电中 2=充电完成 3=充电结束过渡
-        # 5/7=静置(枪连) 9=枪已连接未充电；这些均视为枪已连接。
+        # 立即充电是慢充指令：仅慢充枪连接时可用。
+        # 10=直流快充中，不能据此认为慢充枪已插。
         st = hb.get("bmsChargeStatus")
-        gun_connected = st is not None and str(st) in ("1", "2", "3", "5", "7", "9")
-        plug_on = bool(hb.get("bmsFastPlugOn") or hb.get("bmsSlowPlugOn"))
-        return gun_connected or plug_on  # 枪未插时隐藏
+        try:
+            gun_connected = st is not None and int(st) in BMS_SLOW_PLUGGED_STATES
+        except (TypeError, ValueError):
+            gun_connected = False
+        plug_on = bool(hb.get("bmsSlowPlugOn"))
+        return gun_connected or plug_on  # 慢充枪未插时隐藏
 
     async def async_turn_on(self, **kwargs) -> None:
         await self._send_chain([CHARGE_START], device="ANDROID")
@@ -430,9 +433,20 @@ class FridgeSwitch(ZhijiControlSwitchBase):
     @property
     def extra_state_attributes(self):
         f = self._fridge
+        running = self._car_running()
+        cat = (self.coordinator.data or {}).get("category") or {}
+        basic = cat.get("basic") or {}
+        usg = basic.get("usgMd", cat.get("usgMd"))
         return {
             "约束": "远程控制冰箱需车辆下电",
-            "usgMd": USG_MD_LABELS,
+            "控制可用": running is False,
+            "不可用原因": (
+                "车辆已启动，远程冰箱需下电" if running is True
+                else "车辆使用模式未知，暂时无法确认是否可控制" if running is None
+                else None
+            ),
+            "usgMd": usg,
+            "使用模式": USG_MD_LABELS.get(usg, usg),
             "设定温度": f.get("fridgeSetTempActrSts"),
             "实际温度": f.get("fridgeActualTempActrSts"),
         }

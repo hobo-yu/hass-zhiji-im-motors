@@ -84,6 +84,8 @@ class ZhijiVehicleTracker(CoordinatorEntity, TrackerEntity):
     def extra_state_attributes(self) -> dict:
         p = self._period
         return {
+            "位置名称": p.get("position"),
+            "位置名称来源": "watch 车况 period.position",
             "车速(km/h)": p.get("vehSpeed"),
             "航向": p.get("coOdntSysFmt"),
             "车况时间": ((self.coordinator.data or {}).get("category") or {}).get("updateTime"),

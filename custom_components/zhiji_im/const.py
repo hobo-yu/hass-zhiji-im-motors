@@ -167,8 +167,8 @@ MASSAGE_STRENGTHS_DEFAULT = [
 # ③ 官方 APK 主 dex 无 discharge/v2l/ofbd/「放电」任何字符串（App 原生层无远程放电入口）
 # ④ 公开资料（2024-2026）均只有车机屏「对外供电→立即放电」操作；车主帖明确反馈 App 无法放电
 # 推测为高压安全设计：放电中拔枪会锁死充电口，须在车机旁操作确认
-# 车况侧：bmsChargeStatus==3 涓流充电（非放电）、9 枪连未充；放电输出=bmsOfbdChrgrOtptVol/Crnt（已有传感器）
-# 放电枪插入时 bmsChargeStatus 的取值待实车观察（可能复用 9）
+# 车况侧：bmsOfbdChrgrOtptVol/Crnt 已确认是直流充电桩输出，不是 V2L 放电；
+# 不能用于判断 V2L。V2L 状态字段待确认。
 V2L_REMOTE_UNAVAILABLE = True
 
 # RMT_WINDOW: "1:254"=通风, "2:254"=全关, "3:254"=全开（2026-11-30 实测 0→100%）
@@ -230,14 +230,12 @@ BOOKING_VALUE_OFF = "2:{sh}:{sm}:{eh}:{em}"
 # bmsChargeStatus 枚举
 # LS9 v6 车况实测：hvBattery 里【没有】bmsFastPlugOn/bmsSlowPlugOn 字段，插枪状态只能由本状态推断。
 # 2026-12-01 HA 历史实测校正（30h 全程插枪未拔）：
-#   1 = 充电中（电流 -9A 左右）
+#   1 = 慢充中（电流 -9A 左右）
 #   3 = 涓流充电 / 充电末端恒压小电流（23:38 电流 -9A→-0.15A、SOC 到 80%、剩余时间归零）
-#       ★ 原标"放电中"是错的：真 V2L 放电电流为大正值且 bmsOfbdChrgrOtpt* 有值，
-#         不能靠状态码 3 判断 V2L（见 binary_sensor 的 V2L 判断已改为看输出功率）
-#       ★ 2026-12-01 车主确认：状态 3 实为涓流充电（小负电流继续补电），非"充电结束"
 #   5/7 = 静置/枪连未充的细分态（哨兵开启，电流 +0.55A 持续小放电，SOC 缓降）
-#   9 = 枪已连接未充电
-# 立即充电开关 available：1/2/3/5/7/9 均视为枪连接。
+#   9 = 慢充枪已连接未充电
+#   10 = 直流快充中（2026-12-09 真车快充实测）；不属于慢充枪状态。
+# 立即充电开关 available：仅慢充枪连接状态 1/2/3/7/9。
 BMS_CHARGE_STATUS_LABELS = {
     0: "未充电",
     1: "充电中",
@@ -245,8 +243,23 @@ BMS_CHARGE_STATUS_LABELS = {
     3: "涓流充电",
     5: "静置放电",
     7: "静置放电(枪连)",
+    8: "充电结束",
     9: "枪已连接未充电",
+    10: "快充中",
 }
+
+# 正在充电的状态码。1=慢充中，3=涓流充电，10=直流快充中。
+BMS_ACTIVE_CHARGE_STATES = {1, 3, 10}
+# 直流快充枪已连接：10=快充中，8=实车停止充电后仍插枪。
+# 8 目前只有一次真车样本，后续若出现其他快充停充状态需继续补充。
+BMS_DC_PLUGGED_STATES = {8, 10}
+# 慢充枪已连接的状态码；2=充电完成、7/9=已连接但未充电。
+# 10=直流快充中，不能算作慢充枪插枪。
+BMS_SLOW_PLUGGED_STATES = {1, 2, 3, 7, 9}
+# 充电或任一充电枪连接时保持实时推送，便于及时捕获拔枪。
+BMS_PUSH_ACTIVE_STATES = BMS_ACTIVE_CHARGE_STATES | BMS_DC_PLUGGED_STATES | BMS_SLOW_PLUGGED_STATES
+# 兼容旧命名；语义统一为“慢充枪已连接”。
+BMS_PLUGGED_STATES = BMS_SLOW_PLUGGED_STATES
 
 # 遥控上电（钥匙权限）
 REMOTE_START = ("RMT_KEY_VALIDITY", "1:10")

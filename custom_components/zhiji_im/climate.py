@@ -1,10 +1,11 @@
-"""空调 climate 实体 — 左/右/后 三温区独立控制（MQTT 主 / 云端备）。
+"""空调 climate 实体 — 左/右/后 三温区独立控制。
 
 链路语义：
 - 左（主驾）与右（副驾）共享前排压缩机，电源为整车空调开关（setACStatus），
   温度/风量/AUTO 按 position 独立（0 / 1）；
-- 后排（pos=09）温度/风量独立，AUTO 即后排空调开关，走 acPowerStatus（2026-12-07 抓包实测，可开可关；旧 setAUTOStatus 无效）；
-- 左区额外绑定云端 RMT_AC 作为 MQTT 离线时的备份链路（自动切换）。
+- 后排（pos=09）温度/风量独立，AUTO 即后排空调开关，走 acPowerStatus；
+- MQTT 在线时全部走车机本地链路；车辆下电且 MQTT 断开时，
+  主驾基础开关/设温/极速模式回落云端 RMT_AC；风量/风向仍仅支持 MQTT。
 """
 from __future__ import annotations
 
@@ -162,10 +163,74 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         return bool(self._link and self._link.available)
 
     @property
+    def _usage_mode(self) -> int | None:
+        cat = (self.coordinator.data or {}).get("category") or {}
+        basic = cat.get("basic") or {}
+        value = basic.get("usgMd", cat.get("usgMd"))
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def _car_started(self) -> bool:
+        return self._usage_mode == 3
+
+    @property
+    def _cloud_remote(self) -> bool:
+        return bool(
+            self._zone == "left"
+            and self._link
+            and self._link.cloud_ac_available
+        )
+
+    @property
+    def _control_available(self) -> bool:
+        return self._mqtt_on or self._cloud_remote
+
+    @property
     def available(self) -> bool:
         if self._zone == "left":
-            return self._mqtt_on or bool(self._cloud_ac)
+            return self._mqtt_on or self._cloud_remote or bool(self._cloud_ac)
         return self._mqtt_on
+
+    @property
+    def supported_features(self) -> ClimateEntityFeature:
+        if self._mqtt_on:
+            return self._attr_supported_features
+        if self._cloud_remote:
+            # 云端 RMT_AC 只覆盖主驾基础开关/设温/极速模式，不提供风量和风向。
+            features = (
+                ClimateEntityFeature.TARGET_TEMPERATURE
+                | ClimateEntityFeature.TURN_ON
+                | ClimateEntityFeature.TURN_OFF
+            )
+            if self._zone == "left":
+                features |= ClimateEntityFeature.PRESET_MODE
+            return features
+        return ClimateEntityFeature(0)
+
+    def _unavailable_reason(self) -> str | None:
+        if self._control_available:
+            return None
+        if not self._mqtt_on and self._car_started:
+            return "车辆已启动且 MQTT 断开：远程空调需在熄火状态使用"
+        if not self._mqtt_on and self._usage_mode is None:
+            return "车辆使用模式未知，暂时无法确认云端远程空调是否可用"
+        if self._zone != "left":
+            return "云端远程空调仅支持主驾温区；该温区需 MQTT 在线"
+        return "MQTT 已断开，当前车辆状态不允许云端远程空调"
+
+    def _require_control(self) -> None:
+        if not self._control_available:
+            raise HomeAssistantError(self._unavailable_reason() or "当前空调控制不可用")
+
+    def _require_mqtt(self) -> None:
+        if not self._mqtt_on:
+            raise HomeAssistantError(
+                "MQTT 已断开：风量、风向和后排空调控制只能通过车机本地链路执行。"
+                "请让车机与 HA 恢复同一局域网连接后再操作。"
+            )
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -228,6 +293,10 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         attrs = {
             "控制链路": self._link.last_via if self._link else None,
             "MQTT在线": self._mqtt_on,
+            "车辆使用模式": self._usage_mode,
+            "控制可用": self._control_available,
+            "当前控制链路": "MQTT" if self._mqtt_on else "云端远程" if self._cloud_remote else None,
+            "不可用原因": self._unavailable_reason(),
             "最近指令": last.get("command"),
             "最近指令值": last.get("value"),
             "指令排队中": last.get("pending"),
@@ -247,10 +316,18 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
 
     # ---------- 控制 ----------
     async def async_set_temperature(self, **kwargs) -> None:
+        self._require_control()
         temp = float(kwargs[ATTR_TEMPERATURE])
         temp = max(TEMP_MIN, min(TEMP_MAX, temp))
         if not self._link:
-            raise HomeAssistantError("MQTT 通道未初始化")
+            raise HomeAssistantError("空调控制通道未初始化")
+
+        if not self._mqtt_on:
+            if not await self._link.async_ac_cloud_set_temperature(temp):
+                raise HomeAssistantError("云端远程空调设温失败，请稍后重试")
+            self._set_optimistic(temp=temp, hvac="cool")
+            self.async_write_ha_state()
+            return
 
         # 车端空调处于关闭时，单纯下发温度不会生效（也不会开机）；
         # 这里按 HA 常规语义：设温即视为要用空调，先开机再设温。
@@ -274,8 +351,23 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        self._require_control()
         if not self._link:
-            raise HomeAssistantError("MQTT 通道未初始化")
+            raise HomeAssistantError("空调控制通道未初始化")
+
+        if not self._mqtt_on:
+            if hvac_mode == HVACMode.OFF:
+                ok = await self._link.async_ac_cloud_set_power(False)
+            else:
+                ok = await self._link.async_ac_cloud_set_power(
+                    True, self.target_temperature or 24
+                )
+            if not ok:
+                raise HomeAssistantError("云端远程空调开关失败，请稍后重试")
+            self._set_optimistic(hvac="off" if hvac_mode == HVACMode.OFF else "cool")
+            self.async_write_ha_state()
+            return
+
         if hvac_mode == HVACMode.OFF:
             if self._zone == "rear":
                 ok = await self._link.async_ac_set_auto("rear", False)
@@ -305,6 +397,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
+        self._require_mqtt()
         if not self._link:
             raise HomeAssistantError("MQTT 通道未初始化")
         ok = await self._link.async_ac_set_fan(self._zone, fan_mode)
@@ -313,6 +406,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
+        self._require_mqtt()
         if not self._link:
             raise HomeAssistantError("MQTT 通道未初始化")
         value = WIND_VALUE.get(swing_mode, swing_mode)
@@ -326,21 +420,17 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
+        self._require_control()
         if self._zone != "left":
             return
-        client = self._store["client"]
-        chain = {
-            "极速制冷": [(True, "RMT_AC", AC_FAST_COOL_ON)],
-            "极速加热": [(True, "RMT_AC", AC_FAST_WARM_ON)],
+        value = {
+            "极速制冷": AC_FAST_COOL_ON,
+            "极速加热": AC_FAST_WARM_ON,
         }.get(preset_mode)
-        if not chain:
+        if not value:
             return
-        try:
-            await self.hass.async_add_executor_job(
-                client.control_chain, self._store["vin"], chain
-            )
-        except Exception as e:  # noqa: BLE001
-            raise HomeAssistantError(f"云端极速模式失败: {e}") from e
+        if not await self._link.async_ac_cloud_send(value):
+            raise HomeAssistantError("云端极速模式失败，请稍后重试")
         self._set_optimistic(preset=preset_mode)
         self.async_write_ha_state()
 
@@ -387,6 +477,22 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
         return float(self._hass_data.get("fridge_duration") or 12.0)
 
     @property
+    def _car_started(self) -> bool:
+        basic = ((self.coordinator.data or {}).get("category") or {}).get("basic") or {}
+        return basic.get("usgMd") == 3
+
+    @property
+    def supported_features(self) -> ClimateEntityFeature:
+        return ClimateEntityFeature(0) if self._car_started else self._attr_supported_features
+
+    def _require_power_off(self) -> None:
+        if self._car_started:
+            raise HomeAssistantError(
+                "车辆已启动：远程冰箱控制要求车辆下电（车端限制）。"
+                "请熄火后再操作。"
+            )
+
+    @property
     def hvac_mode(self) -> HVACMode:
         if "hvac" in self._optimistic:
             return HVACMode(self._optimistic["hvac"])
@@ -409,6 +515,8 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
         last = self._hass_data.get("last_control") or {}
         return {
             "工作时长(小时)": self._duration,
+            "控制可用": not self._car_started,
+            "不可用原因": "车辆已启动，远程冰箱需下电" if self._car_started else None,
             "工作模式": f.get("fridgeModeActrSts"),
             "门状态": "开" if f.get("fridgeDoorOpenActrSts") == 1 else "关",
             "锁车后保温(小时)": f.get("hldFdgeAftLckTiSetInfo"),
@@ -445,12 +553,7 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
         self._optimistic.update(optimistic)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        if self.coordinator.data:
-            basic = (self.coordinator.data.get("category") or {}).get("basic") or {}
-            if basic.get("usgMd") == 3:
-                raise HomeAssistantError(
-                    "车辆已启动：远程冰箱控制要求车辆下电（车端限制）。"
-                )
+        self._require_power_off()
         temp = int(self.target_temperature or 8)
         if hvac_mode == HVACMode.OFF:
             self._send(False, temp, {"hvac": "off"})
@@ -458,6 +561,7 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
             self._send(True, temp, {"hvac": "cool", "temp": temp})
 
     async def async_set_temperature(self, **kwargs) -> None:
+        self._require_power_off()
         temp = int(kwargs[ATTR_TEMPERATURE])
         temp = max(-20, min(50, temp))
         on = self.hvac_mode != HVACMode.OFF

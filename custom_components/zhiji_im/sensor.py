@@ -24,13 +24,14 @@ from homeassistant.const import (
 )
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.core import callback
-from homeassistant.helpers.entity import Entity, EntityCategory
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .proxy import add_proxies, get_vehicle_stores
 from .const import (
-    BMS_CHARGE_STATUS_LABELS, DOMAIN, OTA_STATUS_PENDING, OTA_STATUS_PROCESSING, USG_MD_LABELS
+    BMS_ACTIVE_CHARGE_STATES, BMS_CHARGE_STATUS_LABELS, DOMAIN,
+    OTA_STATUS_PENDING, OTA_STATUS_PROCESSING, USG_MD_LABELS
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ async def async_setup_entry(hass, entry, async_add):
 
     def _add_for(vstore):
         sensors = [
-            ZhijiSensor(vstore, "电量", "bmsPackSOCDsp", PERCENTAGE, SensorDeviceClass.BATTERY, state_class=SensorStateClass.MEASUREMENT),
+            ZhijiSensor(vstore, "电量", "bmsPackSOCDsp", PERCENTAGE, SensorDeviceClass.BATTERY, icon="mdi:current-dc", state_class=SensorStateClass.MEASUREMENT),
             ZhijiSensor(vstore, "纯电续航", "cltcVehElecRng", UnitOfLength.KILOMETERS, SensorDeviceClass.DISTANCE),
             ZhijiSensor(vstore, "综合续航", "icbVehElecRng", UnitOfLength.KILOMETERS, SensorDeviceClass.DISTANCE),
             ZhijiSensor(vstore, "燃油续航", "icbVehFuelRng", UnitOfLength.KILOMETERS, SensorDeviceClass.DISTANCE),
@@ -61,14 +62,14 @@ async def async_setup_entry(hass, entry, async_add):
             ZhijiSensor(vstore, "陪伴天数", "activeDays", None, None, icon="mdi:heart", state_class=SensorStateClass.TOTAL_INCREASING),
             ZhijiSensor(vstore, "纯电里程占比", "electricPercentage", PERCENTAGE, None, state_class=SensorStateClass.MEASUREMENT),
             JourneySensor(vstore),
-            ZhijiSensor(vstore, "电池电压", "bmsPackVol", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, state_class=SensorStateClass.MEASUREMENT),
-            ZhijiSensor(vstore, "电池电流", "bmsPackCrnt", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, state_class=SensorStateClass.MEASUREMENT),
+            ZhijiSensor(vstore, "电池电压", "bmsPackVol", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, icon="mdi:current-dc", state_class=SensorStateClass.MEASUREMENT),
+            ZhijiSensor(vstore, "电池电流", "bmsPackCrnt", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, icon="mdi:current-dc", state_class=SensorStateClass.MEASUREMENT),
             ChargePowerSensor(vstore),
             OfficialPowerSensor(vstore),
             ChargeStatusCodeSensor(vstore),
             ChargeRemainTimeSensor(vstore),
             ChargeStatusSensor(vstore),
-            ZhijiSensor(vstore, "充电限值", "imcuChrgTrgtSOCDspCmd", PERCENTAGE, None, icon="mdi:battery-charging-medium", state_class=SensorStateClass.MEASUREMENT),
+            ZhijiSensor(vstore, "充电限值", "imcuChrgTrgtSOCDspCmd", PERCENTAGE, None, icon="mdi:current-ac", state_class=SensorStateClass.MEASUREMENT),
             ZhijiSensor(vstore, "预约充电开关", "imcuReserCtrlDspCmd", None, None, icon="mdi:clock-check-outline", value_map={1: "开", 2: "关"}),
             # 天气/位置名称：v6 车况 data.weatherInfo（云端随车辆位置生成，官方/手表 App 同源）
             WeatherCitySensor(vstore),
@@ -80,6 +81,9 @@ async def async_setup_entry(hass, entry, async_add):
             OTASensor(vstore),
             OTAProgressSensor(vstore),
             NavigationSensor(vstore),
+            NavigationMetricSensor(vstore, "distance"),
+            NavigationMetricSensor(vstore, "time"),
+            NavigationMetricSensor(vstore, "progress"),
             AccelSensor(vstore, "x"),
             AccelSensor(vstore, "y"),
             VehicleVolumeSensor(vstore),
@@ -102,16 +106,40 @@ async def async_setup_entry(hass, entry, async_add):
             WindowPositionSensor(vstore, "右前车窗", "frontRight", "fr"),
             WindowPositionSensor(vstore, "左后车窗", "rearLeft", "rl"),
             WindowPositionSensor(vstore, "右后车窗", "rearRight", "rr"),
-            # V2L 对外放电（OfbdChrgr=off-board charger，外放电输出）
-            RetainSensor(vstore, "V2L输出电压", "bmsOfbdChrgrOtptVol", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, state_class=SensorStateClass.MEASUREMENT),
-            RetainSensor(vstore, "V2L输出电流", "bmsOfbdChrgrOtptCrnt", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, state_class=SensorStateClass.MEASUREMENT),
-            V2LPowerSensor(vstore),
+            # 直流快充（OfbdChrgr=off-board charger，直流充电桩输出；不是 V2L 放电）
+            RetainSensor(vstore, "直流快充输出电压", "bmsOfbdChrgrOtptVol", UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE, icon="mdi:current-dc", state_class=SensorStateClass.MEASUREMENT),
+            RetainSensor(vstore, "直流快充输出电流", "bmsOfbdChrgrOtptCrnt", UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT, icon="mdi:current-dc", state_class=SensorStateClass.MEASUREMENT),
+            DCFastChargePowerSensor(vstore),
         ]
         async_add(sensors)
 
     for vstore in get_vehicle_stores(store):
         _add_for(vstore)
     add_proxies(store, async_add, "sensor")
+
+
+def _charge_status(data: dict) -> int | None:
+    """读取 hvBattery.bmsChargeStatus，兼容 period 旧字段。"""
+    cat = data or {}
+    v = ((cat.get("category") or {}).get("hvBattery") or {}).get("bmsChargeStatus")
+    if v is None:
+        v = (cat.get("category") or {}).get("period", {}).get("bmsChargeStatus")
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _dc_charge_power(period: dict) -> float | None:
+    """直流充电桩输出功率（kW）= 输出电压 × 输出电流。"""
+    try:
+        vol = period.get("bmsOfbdChrgrOtptVol")
+        crnt = period.get("bmsOfbdChrgrOtptCrnt")
+        if vol is None or crnt is None:
+            return None
+        return round(abs(float(vol) * float(crnt)) / 1000, 2)
+    except (TypeError, ValueError):
+        return None
 
 
 def _dig(data: dict, field: str) -> Any:
@@ -400,8 +428,8 @@ class IMDataFreshnessSensor(CoordinatorEntity, SensorEntity):
 class _WeatherSensorBase(CoordinatorEntity, SensorEntity):
     """车辆所在地天气/位置名称基类：v6 车况 data.weatherInfo。
 
-    云端按车辆位置实时生成（城市区名/天气现象/温度/图标），
-    官方与手表 App 显示同源；街道级地址云端不提供（App 端高德逆地理）。
+    天气按车辆位置实时生成（城市区名/天气现象/温度/图标）。
+    位置名称优先取 watch 车况 period.position，天气本身仍取 v6 weatherInfo。
     """
 
     _attr_has_entity_name = True
@@ -439,20 +467,36 @@ class _WeatherSensorBase(CoordinatorEntity, SensorEntity):
 
 
 class WeatherCitySensor(_WeatherSensorBase):
-    """所在位置（区/县名）：官方/手表 App 车辆卡片显示的位置名称."""
+    """所在位置：优先云端 watch 的 period.position（道路/地点名）。
+
+    watch 未返回位置名称时，回落到 v6 weatherInfo.city，避免实体变 unknown。
+    """
 
     _attr_icon = "mdi:map-marker"
 
     def __init__(self, store: dict):
         super().__init__(store, "所在位置", "city")
 
+    def _cloud_position(self) -> str | None:
+        cat = (self.coordinator.data or {}).get("category") or {}
+        value = (cat.get("period") or {}).get("position")
+        if value is None:
+            return None
+        value = str(value).strip()
+        return value or None
+
     @property
     def native_value(self) -> str | None:
-        return self._weather().get("city")
+        return self._cloud_position() or self._weather().get("city")
 
     @property
     def extra_state_attributes(self) -> dict:
-        return {"数据来源": "v6 车况 weatherInfo（跟随车辆位置）"}
+        cloud = self._cloud_position()
+        return {
+            "数据来源": "watch 车况 period.position" if cloud else "v6 车况 weatherInfo.city（回落）",
+            "云端位置名称": cloud,
+            "天气位置名称": self._weather().get("city"),
+        }
 
 
 class WeatherConditionSensor(_WeatherSensorBase):
@@ -739,7 +783,7 @@ class ChargeStatusSensor(ZhijiSensor):
     def __init__(self, store: dict):
         super().__init__(
             store, "充电状态", "bmsChargeStatus", None, None,
-            icon="mdi:ev-station", value_map=BMS_CHARGE_STATUS_LABELS,
+            icon="mdi:current-ac", value_map=BMS_CHARGE_STATUS_LABELS,
         )
 
     @property
@@ -754,19 +798,23 @@ class ChargeStatusSensor(ZhijiSensor):
             calc = None
         return {
             "原始状态码": hb.get("bmsChargeStatus"),
+            "停止原因原始码": hb.get("bmsChrgSpRsn"),
+            "停止原因说明": "智己云端原始码；尚未确认与 GB/T 27930 CST 的映射，不按国标猜测",
             "电池电压(V)": v,
             "电池电流(A)": c,
             "计算功率(kW)": calc,
             "官方功率(kW)": per.get("power"),
             "剩余充电时间(分)": per.get("chargingRemainTime"),
-            "V2L输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
-            "V2L输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+            "充电桩输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
+            "充电桩输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+            "充电桩功率(kW)": _dc_charge_power(per),
+            "快充标记(原始值)": per.get("fastCharge"),
             "数据来源": "GET /api/vus/v6/tab/vehicle (+watch 兜底)",
         }
 
 
 class ChargeStatusCodeSensor(CoordinatorEntity, SensorEntity):
-    """充电状态原始码（0/1/2/3/5/7/9），数值实体，可被 recorder 记录并画历史曲线。"""
+    """充电状态原始码（含 10=快充中），数值实体，可被 recorder 记录并画历史曲线。"""
 
     _attr_has_entity_name = True
     _attr_icon = "mdi:numeric"
@@ -806,7 +854,7 @@ class OfficialPowerSensor(CoordinatorEntity, SensorEntity):
     与自算的带符号「电池功率」对照。"""
 
     _attr_has_entity_name = True
-    _attr_icon = "mdi:flash-outline"
+    _attr_icon = "mdi:current-dc"
     _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
     _attr_device_class = SensorDeviceClass.POWER
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -843,7 +891,7 @@ class ChargePowerSensor(CoordinatorEntity, SensorEntity):
     状态 3 = 涓流充电（小负电流末端补电），对应功率为小负值。"""
 
     _attr_has_entity_name = True
-    _attr_icon = "mdi:flash"
+    _attr_icon = "mdi:current-dc"
     _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
     _attr_device_class = SensorDeviceClass.POWER
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -898,10 +946,11 @@ class ChargePowerSensor(CoordinatorEntity, SensorEntity):
             "功率方向": "充电(负)" if (p is not None and p < 0) else ("放电(正)" if (p is not None and p > 0) else "静默"),
             "官方power": off,
             "数据来源": "电流×电压自算" if p is not None else ("官方power兜底" if off is not None else "无数据"),
-            "充电状态": hb.get("bmsChargeStatus"),
-            "充电状态原始码": hb.get("bmsChargeStatus"),
-            "V2L输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
-            "V2L输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+            "充电状态": BMS_CHARGE_STATUS_LABELS.get(_charge_status(self.coordinator.data), "未知"),
+            "充电状态原始码": _charge_status(self.coordinator.data),
+            "充电桩输出电压(V)": per.get("bmsOfbdChrgrOtptVol"),
+            "充电桩输出电流(A)": per.get("bmsOfbdChrgrOtptCrnt"),
+            "充电桩功率(kW)": _dc_charge_power(per),
             "剩余充电时间(分)": per.get("chargingRemainTime"),
         }
 
@@ -910,11 +959,14 @@ class ChargePowerSensor(CoordinatorEntity, SensorEntity):
         return self.coordinator.last_update_success
 
 
-class V2LPowerSensor(CoordinatorEntity, SensorEntity):
-    """V2L 放电功率 = |bmsOfbdChrgrOtptVol × bmsOfbdChrgrOtptCrnt|（kW，未放电时为 0）."""
+class DCFastChargePowerSensor(CoordinatorEntity, SensorEntity):
+    """直流快充功率（kW）= bmsOfbdChrgrOtptVol × bmsOfbdChrgrOtptCrnt。
+
+    这两个字段是直流充电桩输出，不是 V2L 放电；快充期间应正常显示。
+    """
 
     _attr_has_entity_name = True
-    _attr_icon = "mdi:power-plug-battery"
+    _attr_icon = "mdi:current-dc"
     _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
     _attr_device_class = SensorDeviceClass.POWER
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -922,7 +974,8 @@ class V2LPowerSensor(CoordinatorEntity, SensorEntity):
     def __init__(self, store: dict):
         super().__init__(store["coordinator"])
         self._store = store
-        self._attr_name = "V2L放电功率"
+        self._attr_name = "直流快充功率"
+        # 保留旧 unique_id，避免原 V2L 实体变成孤儿；显示名和语义已纠正。
         self._attr_unique_id = f"{store['vin']}_v2l_power"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, store["vin"])},
@@ -933,13 +986,7 @@ class V2LPowerSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         per = ((self.coordinator.data or {}).get("category") or {}).get("period") or {}
-        vol, crnt = per.get("bmsOfbdChrgrOtptVol"), per.get("bmsOfbdChrgrOtptCrnt")
-        if vol is None or crnt is None:
-            return None
-        try:
-            return round(abs(float(vol) * float(crnt)) / 1000.0, 2)
-        except (TypeError, ValueError):
-            return None
+        return _dc_charge_power(per)
 
     @property
     def available(self) -> bool:
@@ -966,8 +1013,7 @@ class ChargeRemainTimeSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> int | None:
         cat = (self.coordinator.data or {}).get("category") or {}
-        hb = cat.get("hvBattery") or {}
-        if str(hb.get("bmsChargeStatus")) != "1":  # 仅充电中
+        if _charge_status(self.coordinator.data) not in BMS_ACTIVE_CHARGE_STATES:
             return None
         v = (cat.get("period") or {}).get("chargingRemainTime")
         try:
@@ -1204,11 +1250,80 @@ class OTAProgressSensor(CoordinatorEntity, SensorEntity):
         return bool(self._progress) and self.coordinator.last_update_success
 
 
-class NavigationSensor(Entity):
-    """导航信息：状态 + 引导数据（MQTT navigation 域推送）。
+def _navi_number(value: Any) -> float | None:
+    try:
+        return float(value) if value is not None and value != "" else None
+    except (TypeError, ValueError):
+        return None
 
-    数据源：naviGuideInfoChanged 推送（导航中持续更新）、navigationStatus 查询/推送。
-    车端字段随地图版本变化，这里把原始字段原样放进属性，便于后续按实际报文补充解析。
+
+def _navi_active(link) -> bool:
+    status = str((link.navi or {}).get("status") or "").strip().lower()
+    if status in ("nonavi", "no_navi", "not_navigating", "idle", "0"):
+        return False
+    return bool(status or (link.navi or {}).get("destination") or (link.navi or {}).get("guide"))
+
+
+def _navi_merged(link) -> dict:
+    """目的地轮询数据 + Turn-by-Turn 推送数据，推送字段优先。"""
+    navi = link.navi or {}
+    merged = dict(navi.get("destination") or {})
+    merged.update(navi.get("guide") or {})
+    return merged
+
+
+def _navi_metrics(link) -> dict:
+    data = _navi_merged(link)
+    total = _navi_number(data.get("totalDist"))
+    remain = _navi_number(data.get("remainDist"))
+    seconds = _navi_number(data.get("remainRouteTime"))
+    arrived = _navi_number(data.get("arrivalTime"))
+    progress = None
+    traveled = None
+    if total is not None and total > 0 and remain is not None:
+        traveled = max(0.0, total - remain)
+        progress = max(0.0, min(100.0, traveled / total * 100.0))
+    return {
+        "data": data,
+        "total": total,
+        "remain": remain,
+        "traveled": traveled,
+        "seconds": seconds,
+        "arrival": arrived,
+        "progress": progress,
+    }
+
+
+def _fmt_km(meters: float | None) -> str | None:
+    return None if meters is None else f"{meters / 1000.0:.1f} km"
+
+
+def _fmt_minutes(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    minutes = max(0, int((seconds + 59) // 60))
+    if minutes >= 60:
+        return f"{minutes // 60} 小时 {minutes % 60} 分钟"
+    return f"{minutes} 分钟"
+
+
+def _fmt_arrival(value: float | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        ts = value / 1000.0 if value > 10_000_000_000 else value
+        dt = datetime.fromtimestamp(ts)
+        prefix = "明日 " if dt.date() == (datetime.now().date() + timedelta(days=1)) else ""
+        return prefix + dt.strftime("%H:%M")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+class NavigationSensor(SensorEntity):
+    """导航状态与距离/时间/进度详情。
+
+    状态来自 navigationStatus；总里程、剩余里程、剩余时间、预计到达来自
+    destinationInfo（必须大写 GET）。naviGuideInfoChanged 推送可覆盖剩余距离和时间。
     """
 
     _attr_has_entity_name = True
@@ -1218,8 +1333,6 @@ class NavigationSensor(Entity):
     def __init__(self, store: dict):
         self._store = store
         self._link = store.get("link")
-        from homeassistant.helpers.device_registry import DeviceInfo
-
         self._attr_unique_id = f"{store['vin']}_navigation"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, store["vin"])},
@@ -1229,6 +1342,7 @@ class NavigationSensor(Entity):
         self._unsub = None
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
         if self._link:
             self._unsub = self._link.add_listener(self._on_update)
 
@@ -1236,6 +1350,7 @@ class NavigationSensor(Entity):
         if self._unsub:
             self._unsub()
             self._unsub = None
+        await super().async_will_remove_from_hass()
 
     @callback
     def _on_update(self) -> None:
@@ -1246,44 +1361,110 @@ class NavigationSensor(Entity):
         return bool(self._link and self._link.available)
 
     @property
-    def native_value(self):
-        if not self._link:
+    def native_value(self) -> str | None:
+        if not self._link or not (self._link.navi or {}).get("status"):
             return None
-        status = (self._link.navi or {}).get("status")
-        if not status:
-            return None
-        if status in ("noNavi", "NOT_NAVIGATING", "idle"):
-            return "未导航"
-        return "导航中"
+        return "导航中" if _navi_active(self._link) else "未导航"
 
     @property
     def extra_state_attributes(self) -> dict:
         if not self._link:
             return {}
-        guide = self._link.navi.get("guide") or {}
-        attrs = {"原始状态": self._link.navi.get("status")}
-        # 常见字段尽量映射成中文（未知字段原样保留）
-        label_map = {
-            "destName": "目的地",
-            "destination": "目的地",
-            "destPoiName": "目的地",
-            "remainDistance": "剩余距离(米)",
-            "remainDis": "剩余距离(米)",
-            "remainTime": "剩余时间(秒)",
-            "eta": "预计到达",
-            "etaTime": "预计到达",
-            "nextRoadName": "下一条路",
-            "currentRoadName": "当前道路",
-            "roadName": "道路",
-            "naviStatus": "导航状态",
-            "icon": "转向图标",
-            "turnType": "转向类型",
+        m = _navi_metrics(self._link)
+        data = m["data"]
+        poi = data.get("poi") or {}
+        attrs = {
+            "原始状态": (self._link.navi or {}).get("status"),
+            "目的地": poi.get("name") or data.get("destName") or data.get("destination"),
+            "目的地地址": poi.get("address"),
+            "总里程": _fmt_km(m["total"]),
+            "剩余距离": _fmt_km(m["remain"]),
+            "已行驶距离": _fmt_km(m["traveled"]),
+            "剩余时间": _fmt_minutes(m["seconds"]),
+            "预计到达": _fmt_arrival(m["arrival"]),
+            "导航进度": None if m["progress"] is None else f"{m['progress']:.1f}%",
+            "总里程(米)": m["total"],
+            "剩余距离(米)": m["remain"],
+            "已行驶距离(米)": m["traveled"],
+            "剩余时间(秒)": m["seconds"],
+            "导航进度(%)": None if m["progress"] is None else round(m["progress"], 1),
+            "数据来源": "navigationStatus + destinationInfo(GET) + naviGuideInfoChanged",
         }
-        for k, v in guide.items():
-            if isinstance(v, (dict, list)):
-                continue
-            attrs[label_map.get(k, k)] = v
+        updated = (self._link.navi or {}).get("updated")
+        if updated:
+            attrs["数据时间"] = datetime.fromtimestamp(updated).isoformat(timespec="seconds")
         return attrs
+
+
+class NavigationMetricSensor(SensorEntity):
+    """独立导航指标，便于 HA 统计、趋势图和仪表盘。"""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, store: dict, kind: str):
+        self._store = store
+        self._link = store.get("link")
+        self._kind = kind
+        cfg = {
+            "distance": ("导航剩余距离", UnitOfLength.KILOMETERS, SensorDeviceClass.DISTANCE, "mdi:map-marker-distance"),
+            "time": ("导航剩余时间", UnitOfTime.MINUTES, SensorDeviceClass.DURATION, "mdi:clock-outline"),
+            "progress": ("导航进度", PERCENTAGE, None, "mdi:progress-helper"),
+        }[kind]
+        self._attr_name, self._attr_native_unit_of_measurement, self._attr_device_class, self._attr_icon = cfg
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_unique_id = f"{store['vin']}_navigation_{kind}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, store["vin"])},
+            name="智己汽车",
+            manufacturer="IM Motors",
+        )
+        self._unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._link:
+            self._unsub = self._link.add_listener(self._on_update)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _on_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self._link and self._link.available and _navi_active(self._link))
+
+    @property
+    def native_value(self) -> float | int | None:
+        if not self._link:
+            return None
+        m = _navi_metrics(self._link)
+        if self._kind == "distance":
+            return None if m["remain"] is None else round(m["remain"] / 1000.0, 1)
+        if self._kind == "time":
+            return None if m["seconds"] is None else max(0, int((m["seconds"] + 59) // 60))
+        return None if m["progress"] is None else round(m["progress"], 1)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if not self._link:
+            return {}
+        m = _navi_metrics(self._link)
+        return {
+            "显示值": {
+                "distance": _fmt_km(m["remain"]),
+                "time": _fmt_minutes(m["seconds"]),
+                "progress": None if m["progress"] is None else f"{m['progress']:.1f}%",
+            }[self._kind],
+            "总里程": _fmt_km(m["total"]),
+            "已行驶距离": _fmt_km(m["traveled"]),
+            "预计到达": _fmt_arrival(m["arrival"]),
+        }
 
 
 class AccelSensor(SensorEntity):

@@ -36,6 +36,24 @@ const fmtTime = (value) => {
   return `${m}:${String(s).padStart(2, "0")}`;
 };
 
+const parseLrc = (text) => {
+  const lines = [];
+  const stampRe = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const stamps = [...raw.matchAll(stampRe)];
+    if (!stamps.length) continue;
+    const content = raw.replace(stampRe, "").trim();
+    if (!content) continue;
+    for (const m of stamps) {
+      const min = Number(m[1]);
+      const sec = Number(m[2]);
+      const frac = m[3] ? Number(m[3].padEnd(3, "0").slice(0, 3)) : 0;
+      lines.push({ time: min * 60 + sec + frac / 1000, text: content });
+    }
+  }
+  return lines.sort((a, b) => a.time - b.time);
+};
+
 class ZhijiMusicCard extends HTMLElement {
   constructor() {
     super();
@@ -44,13 +62,21 @@ class ZhijiMusicCard extends HTMLElement {
     this._volDragging = false;
     this._timer = null;
     this._rendered = false;
+    this._lyricText = "";
+    this._lyricLines = [];
+    this._lyricNodes = [];
+    this._activeLyric = -1;
   }
 
   setConfig(config) {
     if (!config || !config.entity) {
       throw new Error("zhiji-music-card 需要配置 entity");
     }
-    this._config = { entity: config.entity, name: config.name };
+    this._config = {
+      entity: config.entity,
+      name: config.name,
+      show_lyrics: config.show_lyrics !== false,
+    };
     this._render();
   }
 
@@ -135,6 +161,32 @@ class ZhijiMusicCard extends HTMLElement {
           display: flex; justify-content: space-between; margin-top: 2px;
           font-size: 11px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums;
         }
+        .lyrics {
+          margin-top: 8px; padding-top: 6px;
+          border-top: 1px solid var(--divider-color, rgba(127,127,127,.2));
+        }
+        .lyrics summary {
+          cursor: pointer; list-style: none; font-size: 12px;
+          color: var(--secondary-text-color); user-select: none;
+        }
+        .lyrics summary::-webkit-details-marker { display: none; }
+        .lyrics summary::before { content: "▸"; display: inline-block; margin-right: 6px; }
+        .lyrics[open] summary::before { content: "▾"; }
+        .lyric-list {
+          max-height: 180px; overflow-y: auto; margin-top: 6px;
+          padding: 2px 0; scrollbar-width: thin;
+        }
+        .lyric-line {
+          display: block; width: 100%; border: none; border-radius: 6px;
+          background: transparent; color: var(--secondary-text-color);
+          text-align: center; font-size: 13px; line-height: 1.45;
+          padding: 5px 8px; cursor: pointer;
+        }
+        .lyric-line:hover { background: var(--secondary-background-color, rgba(127,127,127,.1)); }
+        .lyric-line.active {
+          color: var(--primary-text-color); font-weight: 600;
+          background: var(--secondary-background-color, rgba(127,127,127,.12));
+        }
         .controls { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
         button {
           appearance: none; border: none; background: transparent; color: var(--primary-text-color);
@@ -168,6 +220,10 @@ class ZhijiMusicCard extends HTMLElement {
           <input class="seekbar" type="range" min="0" max="1000" value="0">
           <div class="times"><span class="cur">0:00</span><span class="dur">0:00</span></div>
         </div>
+        <details class="lyrics hide">
+          <summary>完整歌词</summary>
+          <div class="lyric-list"></div>
+        </details>
         <div class="controls">
           <button class="icon-btn prev" aria-label="上一首"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">${ICON.prev}</svg></button>
           <button class="play-btn play" aria-label="播放/暂停"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">${ICON.play}</svg></button>
@@ -191,6 +247,8 @@ class ZhijiMusicCard extends HTMLElement {
     this._seekbar = $(".seekbar");
     this._cur = $(".cur");
     this._dur = $(".dur");
+    this._lyrics = $(".lyrics");
+    this._lyricList = $(".lyric-list");
     this._volbar = $(".volbar");
     this._volWrap = $(".vol");
     this._playBtn = $(".play");
@@ -242,6 +300,54 @@ class ZhijiMusicCard extends HTMLElement {
     return key ? `${LOGO_BASE}/${key}.svg` : "";
   }
 
+  _setLyrics(attrs, unavailable) {
+    const text = attrs["歌词全文"] || "";
+    if (text !== this._lyricText) {
+      this._lyricText = text;
+      this._lyricLines = parseLrc(text);
+      this._lyricNodes = [];
+      this._activeLyric = -1;
+      this._lyricList.replaceChildren();
+      for (const line of this._lyricLines) {
+        const node = document.createElement("button");
+        node.type = "button";
+        node.className = "lyric-line";
+        node.textContent = line.text;
+        node.addEventListener("click", () =>
+          this._call("media_seek", { seek_position: Math.round(line.time) })
+        );
+        this._lyricList.appendChild(node);
+        this._lyricNodes.push(node);
+      }
+    }
+    const visible = this._config.show_lyrics && !unavailable && this._lyricLines.length > 0;
+    this._lyrics.classList.toggle("hide", !visible);
+  }
+
+  _updateLyric(pos) {
+    if (!this._lyricNodes.length) return;
+    let active = -1;
+    for (let i = 0; i < this._lyricLines.length; i += 1) {
+      if (this._lyricLines[i].time <= pos) active = i;
+      else break;
+    }
+    if (active === this._activeLyric) return;
+    if (this._activeLyric >= 0 && this._lyricNodes[this._activeLyric]) {
+      this._lyricNodes[this._activeLyric].classList.remove("active");
+      this._lyricNodes[this._activeLyric].removeAttribute("aria-current");
+    }
+    this._activeLyric = active;
+    const node = this._lyricNodes[active];
+    if (node) {
+      node.classList.add("active");
+      node.setAttribute("aria-current", "true");
+      if (this._lyrics.open) {
+        this._lyricList.scrollTop =
+          node.offsetTop - this._lyricList.clientHeight / 2 + node.clientHeight / 2;
+      }
+    }
+  }
+
   _update(stateObj) {
     if (!this._root) return;
     const attrs = stateObj.attributes;
@@ -290,6 +396,7 @@ class ZhijiMusicCard extends HTMLElement {
       }
     }
 
+    this._setLyrics(attrs, unavailable);
     this._tick();
   }
 
@@ -311,6 +418,7 @@ class ZhijiMusicCard extends HTMLElement {
       this._cur.textContent = fmtTime(pos);
     }
     this._dur.textContent = fmtTime(dur);
+    this._updateLyric(pos);
   }
 }
 
@@ -323,13 +431,13 @@ if (!window.customCards.some((c) => c.type === "zhiji-music-card")) {
   window.customCards.push({
     type: "zhiji-music-card",
     name: "智己音乐卡片",
-    description: "音源 logo、专辑封面、音量滑杆与播放控制",
+    description: "音源 logo、专辑封面、完整歌词、音量滑杆与播放控制",
     preview: false,
   });
 }
 
 console.info(
-  "%c ZHIZI-MUSIC-CARD %c 1.0.1.4 ",
+  "%c ZHIZI-MUSIC-CARD %c 1.0.2.3 ",
   "background:#31C27C;color:#fff;border-radius:3px 0 0 3px;padding:2px 4px",
   "background:#333;color:#fff;border-radius:0 3px 3px 0;padding:2px 4px"
 );
