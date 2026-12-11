@@ -100,6 +100,15 @@ async def async_discover_cars(hass) -> list[str]:
     return await hass.async_add_executor_job(_job)
 
 
+def _parse_hosts(raw) -> list[str]:
+    """把多行/逗号分隔的 IP 文本解析成去重保序列表。"""
+    if isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        parts = str(raw or "").replace(",", " ").replace("，", " ").split()
+    return list(dict.fromkeys(str(p).strip() for p in parts if str(p).strip()))
+
+
 class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
@@ -965,9 +974,10 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     # ---------- 局域网车机发现 / 绑定 ----------
     async def async_step_local(self, user_input=None) -> FlowResult:
-        """发现局域网车机（热点网关或家庭 LAN），降级支持手工填 IP。
+        """发现局域网车机，可填多个候选 IP（空格或逗号分隔）。
 
-        MQTT 主机留空 = 只用云端；填了 = MQTT 主链路 + 云端备份自动切换。
+        留空 = 只用内置兜底（immotors.lan / 192.168.100.1）+ 云端备份。
+        集成会逐个探测每个 IP 的 VIN，动态分配给对应车辆。
         """
         pending = self._pending_entry or {}
         cars = await async_discover_cars(self.hass)
@@ -976,16 +986,21 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         vins = pending.get("vins") or []
         multi = len(vins) > 1
         primary_vin = (vins[0] if vins else pending.get("vin") or "").upper()
+        default_hosts = pending.get("mqtt_hosts") or (
+            [pending["mqtt_host"]] if pending.get("mqtt_host") else ([default_host] if default_host else [])
+        )
+        default_hosts_text = ", ".join(_parse_hosts(default_hosts))
 
         if user_input is not None:
-            host = (user_input.get("mqtt_host") or "").strip()
+            hosts = _parse_hosts(user_input.get("mqtt_hosts"))
             if multi:
-                # 多车：VIN 已由车库勾选确定，本步只收 MQTT；data 保留 vins/vehicles
-                data = {**pending, "vin": primary_vin, "mqtt_host": host or None}
+                data = {**pending, "vin": primary_vin, "mqtt_hosts": hosts,
+                        "mqtt_host": hosts[0] if hosts else None}
                 title = f"智己 {len(vins)} 辆车"
             else:
                 vin = (user_input.get("vin") or pending.get("vin") or "").strip().upper()
-                data = {**pending, "vin": vin, "mqtt_host": host or None,
+                data = {**pending, "vin": vin, "mqtt_hosts": hosts,
+                        "mqtt_host": hosts[0] if hosts else None,
                         "vins": [vin] if vin else [], "vehicles": pending.get("vehicles") or []}
                 if vin and vin != pending.get("vin"):
                     ok = await self._verify(pending.get("token"), vin)
@@ -996,7 +1011,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             data_schema=vol.Schema(
                                 {
                                     vol.Required("vin", default=vin): str,
-                                    vol.Optional("mqtt_host", default=host): str,
+                                    vol.Optional("mqtt_hosts", default=", ".join(hosts)): str,
                                 }
                             ),
                             description_placeholders={
@@ -1009,12 +1024,12 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title=title, data=data)
 
         schema = (
-            vol.Schema({vol.Optional("mqtt_host", default=default_host): str})
+            vol.Schema({vol.Optional("mqtt_hosts", default=default_hosts_text): str})
             if multi
             else vol.Schema(
                 {
                     vol.Required("vin", default=pending.get("vin") or ""): str,
-                    vol.Optional("mqtt_host", default=default_host): str,
+                    vol.Optional("mqtt_hosts", default=default_hosts_text): str,
                 }
             )
         )
@@ -1060,11 +1075,13 @@ class ZhijiOptionsFlow(config_entries.OptionsFlow):
         existing = normalize_esphome_entities(self.entry.data.get("esphome_entities"))
         if user_input is not None:
             self._selected_devices = list(user_input.get("esphome_devices") or [])
+            hosts = _parse_hosts(user_input.get("mqtt_hosts"))
             self._pending_data = {
                 **self.entry.data,
                 "token": user_input["token"],
                 "scan_interval": user_input["scan_interval"],
-                "mqtt_host": (user_input.get("mqtt_host") or "").strip() or None,
+                "mqtt_hosts": hosts,
+                "mqtt_host": hosts[0] if hosts else None,
             }
             if not self._selected_devices:
                 # 不接 ESPHome：清空代理并直接保存
@@ -1082,10 +1099,14 @@ class ZhijiOptionsFlow(config_entries.OptionsFlow):
                         default=self.entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL),
                     ): int,
                     vol.Optional(
-                        "mqtt_host",
-                        default=self.entry.data.get("mqtt_host")
-                        or self.entry.options.get("mqtt_host")
-                        or "",
+                        "mqtt_hosts",
+                        default=", ".join(
+                            _parse_hosts(
+                                self.entry.options.get("mqtt_hosts")
+                                or self.entry.data.get("mqtt_hosts")
+                                or ([self.entry.data["mqtt_host"]] if self.entry.data.get("mqtt_host") else [])
+                            )
+                        ),
                     ): str,
                     vol.Required(
                         "esphome_devices",

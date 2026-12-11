@@ -35,10 +35,10 @@
       },
       "local": {
         "title": "发现车机（局域网直连）",
-        "description": "**自动发现结果**：{found}（共 {count} 台）\n\nMQTT 主机填车机 IP（如 192.168.1.50 或热点 192.168.100.1）。填写后 MQTT 为主链路（毫秒级），云端为备份自动切换；**留空则只用云端**。\n\nVIN 默认沿用上一步勾选的车辆。多车条目下 MQTT 主机对所有车共用一个（通常留空走云端更稳妥）。",
+        "description": "**自动发现**：{found}（共 {count} 台）\n\n每行填一个车机 IP，可填多个。留空则只用内置兜底 `immotors.lan` / `192.168.100.1`。\n\n集成会逐个探测每个 IP 的 VIN，自动分配到对应车辆；同一个 IP 换了车也会自动改绑。探测不到时该车回落云端。\n\nVIN 默认沿用上一步勾选的车辆。",
         "data": {
           "vin": "VIN 车架号",
-          "mqtt_host": "车机 MQTT IP（留空=仅云端）"
+          "mqtt_hosts": "车机 MQTT IP（用空格或逗号分隔，可填多个；留空=仅用内置兜底）"
         }
       },
       "phone": {
@@ -113,7 +113,7 @@
           "token": "AccessToken（token 失效时在此更新）",
           "scan_interval": "状态轮询间隔（秒）",
           "esphome_devices": "ESPHome 设备（可多选）",
-          "mqtt_host": "车机 MQTT IP（留空=仅云端）"
+          "mqtt_hosts": "车机 MQTT IP（用空格或逗号分隔，可填多个；留空=内置兜底）"
         }
       },
       "entities": {

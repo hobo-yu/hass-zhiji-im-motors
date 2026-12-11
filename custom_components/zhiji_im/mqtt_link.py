@@ -50,6 +50,18 @@ CLOUD_SEAT_LEVEL = {"off": 0, "low": 1, "mid": 2, "high": 3}
 
 POLL_FAST = 10      # 空调轮询间隔（秒）
 POLL_SLOW = 30      # 座椅/遮阳帘/音乐/按摩/加速度
+STALE_RECONNECT = 90  # started 但未连接未注册持续多久后强制重建（秒）
+
+# 车机会高频推送这些实时量（加速度实测每秒几十帧）。若每帧都 _notify()
+# 全部实体，会瞬间写爆 recorder 并把 HA 前端 WebSocket 挤出 4096 条待发消息。
+# 数据照常写入缓存，但实体刷新最多每秒一次。
+HIGH_FREQ_PUSH = {
+    "positionChanged",
+    "subscribeAccelerationValueWithX",
+    "subscribeAccelerationValueWithY",
+    "volumeChanged",
+}
+HIGH_FREQ_NOTIFY_INTERVAL = 1.0
 
 _POS_SEAT = {v: k for k, v in MASSAGE_POS.items()}
 
@@ -143,9 +155,26 @@ class ImLink:
         self.volume: dict = {"level": None, "muted": None, "min": None, "max": None, "updated": None}
         self.veh_mode: dict = {"super_eco": None, "updated": None}
         self.lyric: dict = {"text": None, "audio_id": None, "updated": None}
+        self._lyric_fetch_task: asyncio.Task | None = None  # 切歌后补拉歌词的任务
         self.last_via: str | None = None  # 最近一次控制链路 mqtt/cloud
         self._degraded_until = 0.0  # 指令失败后短期降级（车机睡眠时避免每条指令都等超时）
         self._last_probe = 0.0  # 上次地址探测时间
+        # 假离线自愈：available 因 120s 无报文变 False 时，TCP 往往仍连着。
+        # 定期发 keepalive 维持时间戳，避免「越离线越不发报文」死锁；连续失败则强制重连。
+        self._last_keepalive = 0.0
+        self._keepalive_misses = 0
+        # 「started 但未连接/未注册」卡死检测：paho loop 在跑但链路已断、
+        # 地址又没变时，心跳和地址重探都不会触发，会永久停在这个中间态。
+        self._stale_since = 0.0
+        # available 翻转检测：_on_link_state(True) 在 TCP 刚连上时触发，早于注册应答，
+        # 那一刻 available 仍为 False，实体会写入 unavailable；注册成功后 available
+        # 变 True 却没有 notify（轮询可能返回空、无推送），实体就一直卡在灰。
+        # 每轮检测翻转，主动通知实体刷新。
+        self._last_available = False
+        self._last_highfreq_notify = 0.0  # 高频推送的实体刷新节流
+        # True = 多车路由协调器独占管理本链路的 start/stop/set_host。
+        # 此时轮询循环只做数据查询和心跳，绝不碰连接生命周期，避免并发重复建连。
+        self.managed_by_router = False
         self._tables_loaded = False  # 按摩部位/模式表是否已从车机拉过
         self._tables_loading = False  # 拉取中（多实体同时触发时去重）
 
@@ -178,12 +207,16 @@ class ImLink:
         self._client.add_state_listener(self._on_link_state)
 
     # ---------- 生命周期 ----------
-    async def async_start(self) -> None:
-        host = await self.hass.async_add_executor_job(self._resolve_host)
-        if host and host != self._client.host:
-            self._client.host = host
-        self._client.start()
-        self._task = self.hass.async_create_task(self._refresh_loop())
+    async def async_start(self, connect: bool = True) -> None:
+        """启动链路。connect=True 时立即连 MQTT；多车路由模式下传 False，
+        只起慢轮询循环，由 MqttRoutingManager 探测到 VIN 后再统一连接。"""
+        if connect:
+            host = await self.hass.async_add_executor_job(self._resolve_host)
+            if host and host != self._client.host:
+                self._client.host = host
+            self._client.start()
+        if self._task is None:
+            self._task = self.hass.async_create_task(self._refresh_loop())
 
     def _candidates(self) -> list[str]:
         """车机 8883 候选地址：配置值优先，其次 mDNS 名，最后热点网关。"""
@@ -218,6 +251,28 @@ class ImLink:
             self._task = None
         await self.hass.async_add_executor_job(self._client.stop)
         self._listeners.clear()
+
+    # ---------- 由路由协调器调用的生命周期操作（唯一入口） ----------
+    async def async_reconnect(self) -> None:
+        """在路由协调器的锁内重建链路，轮询循环不得直接调用。"""
+        c = self._client
+        await self.hass.async_add_executor_job(c.stop)
+        await self.hass.async_add_executor_job(c.start)
+        self._stale_since = 0.0
+        self._degraded_until = 0.0
+        self._keepalive_misses = 0
+        self._notify()
+
+    async def async_switch_host(self, host: str) -> None:
+        """切换车机地址；在路由协调器的锁内调用。"""
+        c = self._client
+        if c.host != host:
+            await self.hass.async_add_executor_job(c.set_host, host)
+        if not c._started:
+            await self.hass.async_add_executor_job(c.start)
+        self._stale_since = 0.0
+        self._degraded_until = 0.0
+        self._notify()
 
     @property
     def available(self) -> bool:
@@ -347,6 +402,9 @@ class ImLink:
             elif fn == "currentSongLyric":
                 txt = payload.get("lyric") or payload.get("value")
                 if isinstance(txt, str):
+                    # 车机既然推了歌词，取消正在进行的补拉任务，避免重复请求
+                    if self._lyric_fetch_task and not self._lyric_fetch_task.done():
+                        self._lyric_fetch_task.cancel()
                     self.lyric["text"] = txt
                     self.lyric["audio_id"] = payload.get("audioId")
                     self.lyric["updated"] = time.time()
@@ -362,7 +420,14 @@ class ImLink:
         except Exception:  # noqa: BLE001
             _LOGGER.debug("IM 推送解析异常(%s)", fn, exc_info=True)
         if changed:
-            self._notify()
+            if fn in HIGH_FREQ_PUSH:
+                # 高频实时量：缓存马上更新，实体刷新限频，避免刷爆 recorder/前端
+                now = time.monotonic()
+                if now - self._last_highfreq_notify >= HIGH_FREQ_NOTIFY_INTERVAL:
+                    self._last_highfreq_notify = now
+                    self._notify()
+            else:
+                self._notify()
 
     def _apply_song(self, payload: dict) -> bool:
         """解析 currentSongChanged 报文（车端真实字段：singer 列表 / collectName / cover / duration）。"""
@@ -384,8 +449,10 @@ class ImLink:
                 if self.music.get(dst) != payload[src]:
                     self.music[dst] = payload[src]
                     changed = True
-        # 切歌后旧歌词立即失效，等新歌曲的 currentSongLyric 到达再显示，
-        # 避免把上一首歌的整首歌词配到新封面上。
+        # 切歌后旧歌词立即失效，避免把上一首歌的整首歌词配到新封面上。
+        # 车机切歌只推 currentSongChanged，不推 currentSongLyric；且切歌瞬间
+        # currentSongLyric 接口会短暂返回空。因此主动延迟补拉，直到拿到与当前
+        # audioId 一致的非空歌词（详见 _async_fetch_lyric）。
         new_audio_id = payload.get("audioId")
         if new_audio_id is not None and str(new_audio_id) != str(self.lyric.get("audio_id")):
             if self.lyric.get("text") is not None:
@@ -393,6 +460,7 @@ class ImLink:
                 self.lyric["audio_id"] = None
                 self.lyric["updated"] = time.time()
                 changed = True
+            self._schedule_lyric_fetch(str(new_audio_id))
         # 歌手：singer 是 [{"id":..,"name":..}]，也可能直接给字符串
         singer = payload.get("singer")
         if singer is not None:
@@ -412,10 +480,59 @@ class ImLink:
                     changed = True
                 except (TypeError, ValueError):
                     pass
-        if payload.get("playState_desc") and self.music.get("play_state_desc") != payload["playState_desc"]:
+        if payload.get("playState_desc") and self.music.get("play_state_desc") != payload["play_state_desc"]:
             self.music["play_state_desc"] = payload["playState_desc"]
             changed = True
         return changed
+
+    def _schedule_lyric_fetch(self, audio_id: str) -> None:
+        """切歌后调度歌词补拉（可多次调用，旧的会被取消，只保留最新一首）。"""
+        if self._lyric_fetch_task and not self._lyric_fetch_task.done():
+            self._lyric_fetch_task.cancel()
+        if not self.hass:
+            return
+        self._lyric_fetch_task = self.hass.async_create_task(
+            self._async_fetch_lyric(audio_id)
+        )
+
+    async def _async_fetch_lyric(self, audio_id: str) -> None:
+        """主动补拉当前曲目歌词。
+
+        车机切歌只推 currentSongChanged，不推 currentSongLyric；切歌瞬间
+        currentSongLyric 接口会短暂返回空。这里按递增延迟重试若干次，直到拿到
+        非空且 audioId 与当前曲目一致的歌词，避免把上一首的歌词配到新歌曲上。
+        """
+        # 切歌后歌词接口需要一点时间才就绪，第一次稍等再取
+        for delay in (1.2, 2.0, 3.0, 4.0, 5.0, 6.0):
+            await asyncio.sleep(delay)
+            if self._stopped:
+                return
+            # 期间又切了歌：让更新一首的任务接管，本任务放弃
+            if str(self.music.get("audio_id")) != str(audio_id):
+                return
+            try:
+                r = await self.hass.async_add_executor_job(
+                    lambda: self._client.request_sync(
+                        "currentSongLyric", "music", {"method": "get"}, timeout=1.2
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            data = (r or {}).get("data") if isinstance(r, dict) else None
+            if not isinstance(data, dict):
+                continue
+            txt = data.get("lyric") or data.get("value")
+            lid = data.get("audioId")
+            if not isinstance(txt, str) or not txt.strip():
+                continue
+            # 车机可能返回上一首的歌词，audioId 不一致就丢弃继续等
+            if lid is not None and str(lid) != str(audio_id):
+                continue
+            self.lyric["text"] = txt
+            self.lyric["audio_id"] = lid if lid is not None else audio_id
+            self.lyric["updated"] = time.time()
+            self._notify()
+            return
 
     def _apply_ac_query(self, fn: str, payload: dict) -> None:
         pos = str(payload.get("position") or "")
@@ -447,7 +564,12 @@ class ImLink:
         round_no = 0
         while not self._stopped:
             try:
-                if self.available:
+                avail = self.available
+                if avail != self._last_available:
+                    self._last_available = avail
+                    _LOGGER.info("IM MQTT available 变化：%s，通知实体刷新", "在线" if avail else "离线")
+                    self._notify()
+                if avail:
                     data = await self.hass.async_add_executor_job(self._poll_once)
                     if data:
                         self._apply_poll(data)
@@ -462,17 +584,69 @@ class ImLink:
                             self._apply_slow(slow)
                             self._notify()
                 else:
-                    # 车机不在线：车可能开到别处/换了网络，定期重探候选地址
+                    # available=False：区分「假离线」（TCP 仍连着但 120s 无报文）
+                    # 和「真断线」（TCP/注册已断）。前者发心跳打破死锁。
                     now = time.time()
-                    if now - self._last_probe > 120:
-                        self._last_probe = now
-                        host = await self.hass.async_add_executor_job(self._resolve_host)
-                        if host and host != self._client.host:
-                            await self.hass.async_add_executor_job(
-                                self._client.set_host, host
+                    c = self._client
+                    if c.linked:
+                        # 假离线：定期轻量心跳维持时间戳，让 available 能自愈
+                        if now - self._last_keepalive >= POLL_SLOW:
+                            self._last_keepalive = now
+                            ok = await self.hass.async_add_executor_job(
+                                c.keepalive, 2.0
                             )
-                            self._degraded_until = 0
-                            self._notify()
+                            if ok:
+                                if self._keepalive_misses:
+                                    _LOGGER.info("IM MQTT 心跳恢复，链路重新在线")
+                                self._keepalive_misses = 0
+                                self._notify()
+                            else:
+                                self._keepalive_misses += 1
+                                # 连续 3 次 (约 90s) 无应答：TCP 半开/车机假死。
+                                # 单连接模式自己重建；多车路由模式交给协调器 heal，
+                                # 避免两边同时 stop/start 造成重复建连互踢。
+                                if self._keepalive_misses >= 3:
+                                    self._keepalive_misses = 0
+                                    if not self.managed_by_router:
+                                        _LOGGER.warning(
+                                            "IM MQTT 心跳连续 3 次无应答，强制重连 %s",
+                                            c.host,
+                                        )
+                                        await self.async_reconnect()
+                    elif self.managed_by_router:
+                        # 多车路由模式：连接生命周期完全由 MqttRoutingManager 负责。
+                        # 这里只清掉心跳计数，绝不能 set_host/start/stop。
+                        self._keepalive_misses = 0
+                    else:
+                        # 单连接模式（无路由）：真断线时自己重探候选地址。
+                        self._keepalive_misses = 0
+                        if c._started:
+                            if not self._stale_since:
+                                self._stale_since = now
+                            elif now - self._stale_since >= STALE_RECONNECT:
+                                _LOGGER.warning(
+                                    "IM MQTT 链路 started 但未连接未注册超过 %ds，强制重建 %s",
+                                    STALE_RECONNECT, c.host,
+                                )
+                                await self.async_reconnect()
+                        else:
+                            self._stale_since = 0.0
+                        if now - self._last_probe > 120:
+                            self._last_probe = now
+                            host = await self.hass.async_add_executor_job(self._resolve_host)
+                            if host and host != c.host:
+                                await self.hass.async_add_executor_job(
+                                    c.set_host, host
+                                )
+                                self._stale_since = 0.0
+                                self._degraded_until = 0
+                                self._notify()
+                            elif host and not c._started:
+                                # 地址没变但链路已停，重新拉起
+                                await self.hass.async_add_executor_job(c.start)
+                                self._stale_since = 0.0
+                                self._degraded_until = 0
+                                self._notify()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

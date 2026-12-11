@@ -35,10 +35,10 @@
       },
       "local": {
         "title": "Vehicle head unit found (LAN direct)",
-        "description": "**Discovery result**: {found} ({count} found)\n\nSet the MQTT host to the head unit IP (e.g. 192.168.1.50, or 192.168.100.1 on the hotspot). When set, MQTT becomes the primary channel (millisecond latency) with automatic fallback to the cloud; **leave empty to use the cloud only**.\n\nThe VIN defaults to the vehicle selected in the previous step. For a multi-vehicle entry, all vehicles share one MQTT host (usually leaving it empty is safer).",
+        "description": "**Discovery**: {found} ({count} found)\n\nEnter one head-unit IP per line; multiple IPs are allowed. Leave empty to use only the built-in defaults `immotors.lan` / `192.168.100.1`.\n\nThe integration probes each IP for its VIN and assigns it to the matching vehicle; if an IP switches to another car it is re-bound automatically. Vehicles with no match fall back to the cloud.\n\nThe VIN defaults to the vehicle selected in the previous step.",
         "data": {
           "vin": "VIN",
-          "mqtt_host": "Head unit MQTT IP (empty = cloud only)"
+          "mqtt_hosts": "Head unit MQTT IPs (separate with spaces or commas; empty = built-in defaults only)"
         }
       },
       "phone": {
@@ -113,7 +113,7 @@
           "token": "Access token (update here when it expires)",
           "scan_interval": "Polling interval (seconds)",
           "esphome_devices": "ESPHome devices (multi-select)",
-          "mqtt_host": "Head unit MQTT IP (empty = cloud only)"
+          "mqtt_hosts": "Head unit MQTT IPs (separate with spaces or commas; empty = built-in defaults)"
         }
       },
       "entities": {

@@ -173,6 +173,7 @@ class ZhijiMusicCard extends HTMLElement {
         .lyrics summary::before { content: "▸"; display: inline-block; margin-right: 6px; }
         .lyrics[open] summary::before { content: "▾"; }
         .lyric-list {
+          position: relative;
           max-height: 180px; overflow-y: auto; margin-top: 6px;
           padding: 2px 0; scrollbar-width: thin;
         }
@@ -184,7 +185,7 @@ class ZhijiMusicCard extends HTMLElement {
         }
         .lyric-line:hover { background: var(--secondary-background-color, rgba(127,127,127,.1)); }
         .lyric-line.active {
-          color: var(--primary-text-color); font-weight: 600;
+          color: var(--primary-text-color); font-weight: 700; font-size: 15px;
           background: var(--secondary-background-color, rgba(127,127,127,.12));
         }
         .controls { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
@@ -220,7 +221,7 @@ class ZhijiMusicCard extends HTMLElement {
           <input class="seekbar" type="range" min="0" max="1000" value="0">
           <div class="times"><span class="cur">0:00</span><span class="dur">0:00</span></div>
         </div>
-        <details class="lyrics hide">
+        <details class="lyrics hide" open>
           <summary>完整歌词</summary>
           <div class="lyric-list"></div>
         </details>
@@ -253,6 +254,10 @@ class ZhijiMusicCard extends HTMLElement {
     this._volWrap = $(".vol");
     this._playBtn = $(".play");
     this._playSvg = $(".play svg");
+
+    this._lyrics.addEventListener("toggle", () => {
+      if (this._lyrics.open) this._centerActiveLyric();
+    });
 
     $(".prev").addEventListener("click", () =>
       this._call("media_previous_track")
@@ -319,9 +324,22 @@ class ZhijiMusicCard extends HTMLElement {
         this._lyricList.appendChild(node);
         this._lyricNodes.push(node);
       }
+      // 新歌词（切歌）默认展开，并延迟把当前播放行滚到正中
+      this._lyrics.open = true;
+      requestAnimationFrame(() => this._tick());
     }
     const visible = this._config.show_lyrics && !unavailable && this._lyricLines.length > 0;
     this._lyrics.classList.toggle("hide", !visible);
+  }
+
+  _centerActiveLyric() {
+    const idx = this._activeLyric;
+    if (idx < 0 || !this._lyricNodes[idx]) return;
+    const node = this._lyricNodes[idx];
+    const list = this._lyricList;
+    if (!list.clientHeight) return;
+    const target = node.offsetTop - list.clientHeight / 2 + node.clientHeight / 2;
+    list.scrollTop = Math.max(0, target);
   }
 
   _updateLyric(pos) {
@@ -341,10 +359,7 @@ class ZhijiMusicCard extends HTMLElement {
     if (node) {
       node.classList.add("active");
       node.setAttribute("aria-current", "true");
-      if (this._lyrics.open) {
-        this._lyricList.scrollTop =
-          node.offsetTop - this._lyricList.clientHeight / 2 + node.clientHeight / 2;
-      }
+      if (this._lyrics.open) this._centerActiveLyric();
     }
   }
 
@@ -437,7 +452,7 @@ if (!window.customCards.some((c) => c.type === "zhiji-music-card")) {
 }
 
 console.info(
-  "%c ZHIZI-MUSIC-CARD %c 1.0.2.3 ",
+  "%c ZHIZI-MUSIC-CARD %c 1.0.3.2 ",
   "background:#31C27C;color:#fff;border-radius:3px 0 0 3px;padding:2px 4px",
   "background:#333;color:#fff;border-radius:0 3px 3px 0;padding:2px 4px"
 );

@@ -520,16 +520,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 记录最近一次控车结果（供实体展示 pending/失败原因）
     store["last_control"] = {}
 
-    # 局域网 MQTT 主链路（车机 8883）：发现失败/车辆离线时实体自动回落云端
-    mqtt_host = entry.data.get("mqtt_host") or entry.options.get("mqtt_host") or "192.168.100.1"
-    # 用配置条目 ID 派生稳定的 MQTT MAC：车机 broker 有接入数上限，若每次 HA
-    # 重启都换 MAC，旧名额靠异常遗嘱才清理 → 累积占满后手机/HA 都连不上(ret=2)。
-    # entry_id 是配置条目的永久唯一标识，重启不变、多实例天然隔离。
-    mqtt_mac = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"zhiji-im-{entry.entry_id}"))
-    link = ImLink(hass, store, mqtt_host, mac=mqtt_mac)
-    store["link"] = link
-    await link.async_start()
-    _LOGGER.info("IM 局域网 MQTT 主链路已配置：%s（mac=%s，云端为备份）", mqtt_host, mqtt_mac[:8])
+    # ---- 局域网 MQTT 多车链路（车机 8883）----
+    # 候选 IP = 用户手填列表 + 内置兜底（mDNS / 热点网关）。每辆车一条固定 ImLink，
+    # 由 MqttRoutingManager 周期性探测每个 IP 的 VIN，动态分配给对应的车。
+    # MAC 用 entry_id + VIN 派生：稳定（重启不变、不累积名额）、且每车不同互不干扰。
+    from .mqtt_routing import BUILTIN_HOSTS, MqttRoutingManager
+
+    configured_hosts = (
+        entry.data.get("mqtt_hosts")
+        or entry.options.get("mqtt_hosts")
+        or []
+    )
+    legacy_host = entry.data.get("mqtt_host") or entry.options.get("mqtt_host")
+    if isinstance(configured_hosts, str):
+        configured_hosts = [h.strip() for h in configured_hosts.replace(",", " ").split() if h.strip()]
+    host_candidates = list(dict.fromkeys([*configured_hosts, *BUILTIN_HOSTS]))
+    if legacy_host and legacy_host not in host_candidates:
+        host_candidates.insert(0, legacy_host)
+
+    links: dict[str, ImLink] = {}
+    for v, vstore in vehicles.items():
+        v_mac = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"zhiji-im-{entry.entry_id}-{v}"))
+        # 初始 host 给第一个候选，路由协调器启动后会立刻探测并纠正
+        init_host = host_candidates[0] if host_candidates else "192.168.100.1"
+        vlink = ImLink(hass, vstore, init_host, mac=v_mac)
+        vstore["link"] = vlink
+        links[v] = vlink
+        # 只起慢轮询循环（空调/音乐/歌词），不立即连 MQTT；
+        # 由路由协调器探测到 VIN 后统一连接，避免多车初期连错 IP 串数据。
+        await vlink.async_start(connect=False)
+    store["mqtt_links"] = links
+
+    router = MqttRoutingManager(hass, host_candidates, links)
+    store["mqtt_router"] = router
+    await router.async_start()
+    _LOGGER.info(
+        "IM 局域网 MQTT 多车链路已配置：%d 辆车，候选地址 %s（每车稳定 MAC）",
+        len(links), ", ".join(host_candidates),
+    )
 
     # 实时推送通道（官方 App 同款 WS）：车况活跃时连接推送，静默时自动断开只留慢速轮询
     push = ZhijiPushClient(
@@ -579,7 +607,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         store = hass.data[DOMAIN].pop(entry.entry_id, None)
         if store:
-            if store.get("link"):
+            router = store.get("mqtt_router")
+            if router:
+                await router.async_stop()
+            for vlink in (store.get("mqtt_links") or {}).values():
+                await vlink.async_stop()
+            # 兼容旧 store 单 link
+            if store.get("link") and not store.get("mqtt_links"):
                 await store["link"].async_stop()
             if store.get("push"):
                 await store["push"].stop()

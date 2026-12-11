@@ -94,6 +94,9 @@ class ImMqttClient:
         # 上限，每次重启换 MAC 会累积占名额，最终导致手机/HA 都连不上(ret=2
         # "已达接入数量限制")。仅独立使用时才退化为随机。
         self.mac = mac or str(uuid.uuid4())
+        # 生命周期锁：start/stop/set_host 必须由单一所有者串行调用。
+        # 多车路由与轮询循环曾并发调用，导致同一 client_id 连两次互踢。
+        self._life_lock = threading.RLock()
         self._lock = threading.Lock()
         self._replies: deque[dict] = deque(maxlen=200)
         self._listeners: dict[str, list[Callable[[dict], None]]] = {}
@@ -110,15 +113,20 @@ class ImMqttClient:
         """切换车机地址（车在热点/家里之间移动时 IP 会变）。"""
         if not host or host == self.host:
             return False
-        _LOGGER.info("IM MQTT 切换车机地址：%s → %s", self.host, host)
-        was_started = self._started
-        self.stop()
-        self.host = host
-        if was_started:
-            self.start()
+        with self._life_lock:
+            _LOGGER.info("IM MQTT 切换车机地址：%s → %s", self.host, host)
+            was_started = self._started
+            self.stop()
+            self.host = host
+            if was_started:
+                self.start()
         return True
 
     def start(self) -> None:
+        with self._life_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         if self._started:
             return
         self._started = True
@@ -144,21 +152,27 @@ class ImMqttClient:
             _LOGGER.warning("IM MQTT 启动失败(%s:%s): %s", self.host, self.port, e)
 
     def stop(self) -> None:
-        self._started = False
-        c = self._client
-        if c:
-            try:
-                # 主动发 will(msg_type=5) 通知车机下线，让 broker 立即释放接入名额；
-                # 否则只有异常掉线时 broker 才会代发遗嘱，正常重启会残留名额累积占满。
-                if self._registered:
-                    c.publish(REGISTER_TOPIC, build_payload(MT_WILL, {"mac": self.mac}), qos=0)
-                c.disconnect()
-                c.loop_stop()
-            except Exception:  # noqa: BLE001
-                pass
-        self._client = None
-        self._registered = False
-        self._set_connected(False)
+        with self._life_lock:
+            self._started = False
+            c = self._client
+            if c:
+                try:
+                    # 先摘掉回调：paho 网络线程里可能还有在途 CONNACK/报文，
+                    # 若不摘除，旧连接会在新连接之后回调，把状态和注册次序搅乱。
+                    c.on_connect = None
+                    c.on_disconnect = None
+                    c.on_message = None
+                    # 主动发 will(msg_type=5) 通知车机下线，让 broker 立即释放接入名额；
+                    # 否则只有异常掉线时 broker 才会代发遗嘱，正常重启会残留名额累积占满。
+                    if self._registered:
+                        c.publish(REGISTER_TOPIC, build_payload(MT_WILL, {"mac": self.mac}), qos=0)
+                    c.disconnect()
+                    c.loop_stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._client = None
+            self._registered = False
+            self._set_connected(False)
 
     # ---------- paho 回调（网络线程） ----------
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
@@ -251,12 +265,34 @@ class ImMqttClient:
 
     # ---------- 对外 API ----------
     @property
+    def linked(self) -> bool:
+        """仅看 TCP 连接 + 注册状态，不看报文新鲜度。用于假离线时判断链路是否还活着。"""
+        return self._connected and self._registered
+
+    @property
     def available(self) -> bool:
         """连接且已注册，且最近 5 分钟内有过报文（防止车机静默但 TCP 未断的假在线）。"""
-        if not (self._connected and self._registered):
+        if not self.linked:
             return False
         latest = max(self._registered_ts, self._last_msg_ts)
         return (time.time() - latest) < 120
+
+    def keepalive(self, timeout: float = 2.0) -> bool:
+        """发一个轻量查询刷新 _last_msg_ts。
+
+        车机熄火/睡眠时无推送也无轮询应答，120s 后 available 变 False，
+        而轮询循环只在 available 时跑——会形成「越离线越不发报文」死锁。
+        由上层在假离线（TCP 仍连着）时定期调用本方法打破死锁。
+        返回是否收到应答（含 ret!=0 也算，只要车机回话）。
+        """
+        if not self.linked:
+            return False
+        resp = self.request_sync(
+            "getVehicleInfo", "vehicleinfo", {"method": "get", "position": ""},
+            timeout=timeout,
+        )
+        # _on_message 对任何可解密报文都会刷新 _last_msg_ts；有应答即视为链路活跃
+        return resp is not None
 
     def add_listener(self, function: str, cb: Callable[[Any], None]) -> None:
         self._listeners.setdefault(function, []).append(cb)

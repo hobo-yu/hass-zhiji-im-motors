@@ -93,7 +93,9 @@ After signing in, the integration lists every vehicle on the account. You can se
 
 ## Optional: head unit MQTT link
 
-When the car and Home Assistant are on the same network, enter the head unit IP (for example `192.168.1.50`; on the car's own hotspot it is `192.168.100.1`). MQTT then becomes the primary link with millisecond latency and the cloud is used as a fallback. The sunshade and media player entities only become available once this is filled in; leave it empty to use the cloud only.
+When the car and Home Assistant are on the same network, enter the head unit IP in the options and MQTT becomes the primary link with millisecond latency, with the cloud used as a fallback. The sunshade, media player and seat massage entities only become available once this is filled in; leave it empty to use the cloud only.
+
+You can enter **multiple candidate IPs** (separated by spaces or commas, so it works on a phone keyboard), plus built-in fallbacks `immotors.lan` and `192.168.100.1`. The integration reads each head unit's VIN and dynamically assigns every address to the matching car: an address that switches cars is re-bound automatically, when several addresses report the same car the lowest-latency one wins, and cars with no match disconnect and fall back to the cloud. In multi-car setups each car connects independently without consuming extra head-unit slots, so no per-car configuration is needed.
 
 ## Optional: custom music card
 
@@ -126,7 +128,7 @@ Almost always an expired token. Check Settings → System → Repairs for an aut
 The previous flow was interrupted. It is removed on the next start, or you can delete it in the app — but **do not delete the `HomeAssistant` one**.
 
 **How do I use several cars?**
-Select them all when adding the entry; each car becomes its own device. The MQTT host is shared by all cars (usually leaving it empty and using the cloud is the safer choice).
+Select them all when adding the entry; each car becomes its own device. The head-unit MQTT link accepts multiple candidate IPs and assigns each address to the matching car by VIN; leave it empty to use the cloud for all cars.
 
 ## Privacy
 
