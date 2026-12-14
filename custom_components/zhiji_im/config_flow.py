@@ -1,25 +1,33 @@
 """配置流程：手表扫码 / 手动 token / 手机号短信 三种登录，统一车库多选."""
 from __future__ import annotations
 
+import base64 as _b64
 import logging
-import os
 import secrets as _secrets
 import socket
 import time
 import urllib.parse
+from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components.http import auth as http_auth
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.selector import (
     DeviceFilterSelectorConfig,
     DeviceSelector,
+    QrCodeSelector,
+    QrCodeSelectorConfig,
+    QrErrorCorrectionLevel,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from . import tmp_devices
@@ -35,31 +43,19 @@ from .const import (
     TMP_BIND_BRAND,
     TMP_BIND_MODEL,
 )
+from .http import CAPTCHA_VIEW_PATH, store_captcha
 from .proxy import PROXY_DOMAINS, normalize_esphome_entities
 
 _LOGGER = logging.getLogger(__name__)
 
 
-# ---------- 同步文件 I/O（供 executor 调用，勿在事件循环里直接执行）----------
-def _write_png_to_www(config_dir: str, filename: str, png: bytes) -> str:
-    """在 executor 线程中把 PNG 写入 /config/www（缺失则创建目录），返回 /local URL。"""
-    www_dir = os.path.join(config_dir, "www")
-    os.makedirs(www_dir, exist_ok=True)
-    path = os.path.join(www_dir, filename)
-    with open(path, "wb") as fh:
-        fh.write(png)
-    return f"/local/{filename}?v={_secrets.token_hex(4)}"
+def _mask_credential(value: object) -> str:
+    """脱敏凭据类标识（deviceId 可当凭据用，日志里不能出现完整值）。"""
+    text = str(value or "")
+    if len(text) <= 8:
+        return "***"
+    return f"{text[:4]}…{text[-4:]}"
 
-
-def _write_bind_qr(config_dir: str, url: str) -> str:
-    """在 executor 线程中生成绑定二维码 PNG（www 目录缺失则创建），返回 /local URL。"""
-    import segno
-
-    www_dir = os.path.join(config_dir, "www")
-    os.makedirs(www_dir, exist_ok=True)
-    path = os.path.join(www_dir, "zhiji_bind_qr.png")
-    segno.make(url, error="m").save(path, scale=6, border=2)
-    return f"/local/zhiji_bind_qr.png?v={_secrets.token_hex(4)}"
 
 MODE_BIND = "watch_bind"
 MODE_TOKEN = "manual_token"
@@ -158,6 +154,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._sms_sent_at: float = 0.0
         self._captcha_state: str | None = None
         self._captcha_png: str | None = None
+        self._captcha_token: str | None = None
         # 车库多选（token → 车辆列表）
         self._vehicles: list[dict] = []
 
@@ -295,14 +292,14 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 IMCloudClient(token=token, device_id=did).unbind_device(did)
                 done.append(did)
-                _LOGGER.info("reauth: 临时 deviceId %s 已从云端清理", did)
+                _LOGGER.info("reauth: 临时 deviceId %s 已从云端清理", _mask_credential(did))
             except IMCloudError as e:
                 if e.code == "22081":
                     done.append(did)
                 else:
-                    _LOGGER.debug("reauth: 清理临时 deviceId %s 失败: %s", did, e)
+                    _LOGGER.debug("reauth: 清理临时 deviceId %s 失败: %s", _mask_credential(did), e)
             except Exception:  # noqa: BLE001
-                _LOGGER.debug("reauth: 清理临时 deviceId %s 异常", did, exc_info=True)
+                _LOGGER.debug("reauth: 清理临时 deviceId %s 异常", _mask_credential(did), exc_info=True)
         if done:
             tmp_devices.discard(self.hass.config.config_dir, done)
         self._tmp_device_id = None
@@ -396,20 +393,25 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return data
 
-    async def _qr_placeholders(self) -> dict:
-        """把绑定链接生成二维码 PNG 写到 /local，供配置弹窗直接展示。"""
-        qr_url = ""
-        try:
-            # 写盘放到 executor，避免阻塞事件循环；相对路径跟随手机当前访问的 HA 地址
-            qr_url = await self.hass.async_add_executor_job(
-                _write_bind_qr, self.hass.config.config_dir, self._bind_url
+    def _qr_selector(self):
+        """用 HA 内建 QrCodeSelector 在表单内联渲染绑定二维码。
+
+        二维码数据直接编码进选择器配置由前端渲染，不再写入 /config/www
+        （该目录经 /local/ 免登录公开，且二维码含永久 deviceId 凭据）。
+        """
+        return QrCodeSelector(
+            config=QrCodeSelectorConfig(
+                data=self._bind_url or "",
+                scale=6,
+                error_correction_level=QrErrorCorrectionLevel.QUARTILE,
             )
-        except Exception:
-            _LOGGER.debug("生成绑定二维码失败", exc_info=True)
+        )
+
+    async def _qr_placeholders(self) -> dict:
+        """绑定的文本占位符（二维码本身由 QrCodeSelector 渲染）。"""
         return {
             "bind_url": self._bind_url,
             "code": self._bind_code,
-            "qr_url": qr_url,
         }
 
     # ---------- Token 失效后的原地重新绑定 ----------
@@ -530,11 +532,15 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _bind_wait_form(self, duration: int, errors: dict | None = None, refresh: bool = False):
         qr = await self._qr_placeholders()
+        # 二维码由 QrCodeSelector 内联渲染，绑定链接仅作文本兜底；两者都不落盘。
+        schema: dict = {
+            vol.Optional("qr_code"): self._qr_selector(),
+            **self._back_field(),
+        }
         return self.async_show_form(
             step_id="bind_wait",
             errors=errors or {},
-            # 等待页也要能退出：勾「返回」再提交即回到方式选择页（旧码作废）
-            data_schema=vol.Schema(self._back_field()),
+            data_schema=vol.Schema(schema),
             description_placeholders={
                 **qr,
                 "duration": str(duration),
@@ -706,20 +712,23 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 except Exception as e:
                     _LOGGER.debug("带验证码发短信失败: %s", e)
                     errors["base"] = "sms_send_failed"
-        # 把 PNG 写到 /local 供表单直接展示（写盘放到 executor，避免阻塞事件循环）
+        # 验证码图片只存内存，通过带签名的鉴权 view 提供（绝不写入免登录的 /local）。
         img_url = ""
         try:
-            import base64 as _b64
-
             png = _b64.b64decode(self._captcha_png or "")
-            img_url = await self.hass.async_add_executor_job(
-                _write_png_to_www,
-                self.hass.config.config_dir,
-                "zhiji_captcha.png",
-                png,
-            )
+            if png:
+                token = _secrets.token_hex(16)
+                self._captcha_token = token
+                store_captcha(self.hass, token, png)
+                signed = http_auth.async_sign_path(
+                    self.hass,
+                    CAPTCHA_VIEW_PATH.format(token=token),
+                    timedelta(minutes=10),
+                    use_content_user=True,
+                )
+                img_url = signed
         except Exception as e:
-            _LOGGER.debug("写验证码图片失败: %s", e)
+            _LOGGER.debug("准备验证码图片失败: %s", e)
         return self.async_show_form(
             step_id="phone_captcha",
             errors=errors,
@@ -855,7 +864,10 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     # 非必填：勾「返回」时不被必填校验拦住，空值在代码里提示
-                    vol.Optional("token", default=""): str,
+                    # token 是账号凭据：用 PASSWORD 输入框，不预填、回显为掩码
+                    vol.Optional("token"): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    ),
                     vol.Optional("vin", default=self._reauth_vin): str,
                     vol.Optional("scan_interval", default=DEFAULT_SCAN_INTERVAL): int,
                     **self._back_field(),
@@ -937,7 +949,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if (self._pending_entry or {}).get("need_bind"):
                 ok = await self.hass.async_add_executor_job(client.self_bind_device)
                 if not ok:
-                    _LOGGER.warning("deviceId 自绑定未生效，续期可能失败: %s", dev_id)
+                    _LOGGER.warning("deviceId 自绑定未生效，续期可能失败: %s", _mask_credential(dev_id))
             self._vehicles = await self.hass.async_add_executor_job(client.get_vehicle_list)
         except Exception as e:
             _LOGGER.debug("拉车库失败: %s", e)
@@ -1098,9 +1110,11 @@ class ZhijiOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             self._selected_devices = list(user_input.get("esphome_devices") or [])
             hosts = _parse_hosts(user_input.get("mqtt_hosts"))
+            # token 是凭据：表单不预填；留空表示沿用原 token
+            new_token = (user_input.get("token") or "").strip()
             self._pending_data = {
                 **self.entry.data,
-                "token": user_input["token"],
+                "token": new_token or self.entry.data.get("token", ""),
                 "scan_interval": user_input["scan_interval"],
                 "mqtt_hosts": hosts,
                 "mqtt_host": hosts[0] if hosts else None,
@@ -1113,9 +1127,10 @@ class ZhijiOptionsFlow(config_entries.OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required(
-                        "token", default=self.entry.data.get("token", "")
-                    ): str,
+                    # 不预填凭据；留空表示沿用已保存的 token
+                    vol.Optional("token"): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    ),
                     vol.Optional(
                         "scan_interval",
                         default=self.entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL),

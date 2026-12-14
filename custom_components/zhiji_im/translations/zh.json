@@ -10,9 +10,10 @@
       },
       "bind_wait": {
         "title": "等待在智己汽车App内扫码确认",
-        "description": "![智己绑定二维码]({qr_url})\n\n打开**智己汽车App**，扫上面的二维码并在App里点确认。绑定码：`{code}`（有效 {duration} 秒）。\n\n如果图片没显示，可复制下面链接到手机浏览器打开：\n\n```\n{bind_url}\n```\n\n**扫码后 App 里显示的设备名**：首次添加是 `HomeAssistant`；重新认证时是 `HA-TmpBind`（临时设备），这是正常的——验证通过后集成会自动删掉临时设备，并把原来的 `HomeAssistant` 重新绑上。\n\n**在 App 里确认完之后**，再点击下方「提交」。\n\n**想换一种认证方式？勾选下面的「返回上一步」，再点「提交」。**",
+        "description": "打开**智己汽车App**，扫上方表单里显示的二维码并在App里点确认。绑定码：`{code}`（有效 {duration} 秒）。\n\n如果二维码没显示，把下面的链接复制到手机浏览器打开：\n\n```\n{bind_url}\n```\n\n**扫码后 App 里显示的设备名**：首次添加是 `HomeAssistant`；重新认证时是 `HA-TmpBind`（临时设备），这是正常的——验证通过后集成会自动删掉临时设备，并把原来的 `HomeAssistant` 重新绑上。\n\n**在 App 里确认完之后**，再点击下方「提交」。\n\n**想换一种认证方式？勾选下面的「返回上一步」，再点「提交」。**",
         "data": {
-          "go_back": "← 返回上一步，换一种认证方式"
+          "go_back": "← 返回上一步，换一种认证方式",
+          "qr_code": "在智己汽车App内扫这个二维码"
         }
       },
       "bind_vin": {
@@ -25,7 +26,7 @@
       },
       "token": {
         "title": "手动填写 Token",
-        "description": "粘贴抓包获得的 accessToken（智己汽车 App 或其他通道均可）。账号信息将凭 token 自动获取，无需手填。",
+        "description": "访问 Token（密码框输入；留空表示沿用已保存的 Token）",
         "data": {
           "token": "AccessToken",
           "vin": "VIN 车架号",
@@ -110,7 +111,7 @@
         "title": "更新配置",
         "description": "第一步：先选择要接入的 ESPHome 设备（如充电口小门控制器），下一步再选实体并重命名。不选设备则不接入 ESPHome（已创建的代理会被清理）。",
         "data": {
-          "token": "AccessToken（token 失效时在此更新）",
+          "token": "访问 Token（密码框；留空表示沿用当前 Token）",
           "scan_interval": "状态轮询间隔（秒）",
           "esphome_devices": "ESPHome 设备（可多选）",
           "mqtt_hosts": "车机 MQTT IP（用空格或逗号分隔，可填多个；留空=内置兜底）"

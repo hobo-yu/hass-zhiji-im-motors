@@ -3,6 +3,19 @@
 本地开发使用四段式版本号 `X.Y.Z.N`（如 `1.0.1.3`）：前三位为正式版本，最后一位是本地迭代号。
 发布时去掉第四段、把第三位 +1（`1.0.1.N` → `1.0.2`），因此一个正式版本可能包含多个本地迭代的改动，统一汇总到本节。
 
+## v1.0.6（2026-12-15）
+
+### 安全 / 修复
+
+- **HACS 完整审核意见（frenck）**，安全加固：
+  - 绑定二维码不再写成 `/config/www` 里的 PNG。该目录经 `/local/` 免登录公开，而二维码含永久 `deviceId`（`renew_token()` 用它换新 accessToken），任何能访问 HA 的人都能读取并接管车账号。现改用 HA 内建 `QrCodeSelector` 在表单内联渲染，不再落盘，也不需要 segno。短信验证码图片同样只存内存，经带签名的鉴权 view（`async_sign_path` + `HomeAssistantView`）提供；setup 时删除遗留的 `zhiji_bind_qr.png` / `zhiji_captcha.png`。
+  - `api.py`、`config_flow.py` 里的完整 `deviceId` 一律脱敏（它相当于凭据）。
+  - access token 输入框改用 `TextSelector(type=PASSWORD)` 且不预填；选项表单留空时保留已保存的 token。
+  - `send_command` 服务改为在 `async_setup` 用 `async_register_admin_service` 全局注册一次（仅管理员），并强制要求 `vin`，避免多车条目下发错车或某条目卸载后服务消失。
+- **修正 0 点与缺值处理**：预约充电时段和冰箱温度此前用 `or 22` / `or 6` / `or 8`，会把合法的 0 点/0 ℃ 或缺失的读数悄悄替换成默认值写进车里。现改为显式 `None` 判断，时段缺失时拒绝下发而非猜测；改预约时间不再强制开启预约充电，保留原开关状态；预约开关/时钟的乐观值（`?` 配 `:02d`）缺分钟时不再抛异常。本地迭代 `1.0.5.2`。
+- **修复 executor 线程中的状态更新**：executor 任务里的 `async_write_ha_state()`（switch/number/climate）改用线程安全的 `schedule_update_ha_state()`，关窗定时器回调改为真正的 `@callback`。锁车/解锁、哨兵指令失败现在抛 `HomeAssistantError`，不再只记日志假装成功。预约开关/时间、充电限值、冰箱 climate 的乐观值在车端确认后清除，实体恢复跟随车况。
+- **按审核意见移除两项未验证功能**：OTA 升级按钮（会立即刷写车辆固件，且 `version`/`otaVersion` 目标版本语义无法在真车确认）与前排 AUTO 空调模式（`setAUTOStatus` 无实测样本、可能被车端静默忽略）已移除。后排 AUTO（经 `acPowerStatus` 实测）不变。
+
 ## v1.0.5（2026-12-14）
 
 ### 修复

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time as pytime  # 别名避免被 time.py 平台子模块覆盖（子模块 import 会 setattr 到包对象上）
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -12,11 +13,17 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from . import tmp_devices
 from .api import IMCloudClient, IMCloudError
+from .http import ZhijiCaptchaView
 from .proxy import cleanup_removed_proxies, normalize_esphome_entities
 from .const import BMS_PUSH_ACTIVE_STATES, DEFAULT_SCAN_INTERVAL, DOMAIN, OTA_STATUS_PROCESSING
 from .mqtt_link import ImLink
@@ -169,11 +176,76 @@ SEND_COMMAND_SCHEMA = vol.Schema(
     {
         vol.Required("command_type"): cv.string,
         vol.Required("value"): cv.string,
+        # 多车条目下必须指定目标车（VIN）；device 为可选的设备标识别名
+        vol.Required("vin"): cv.string,
+        vol.Optional("device"): cv.string,
         vol.Optional("use_control3", default=True): cv.boolean,
         vol.Optional("operate_device", default="watch"): cv.string,
         vol.Optional("wake_first", default=True): cv.boolean,
     }
 )
+
+
+def _remove_legacy_www_images(config_dir: str) -> None:
+    """删除旧版写到 /config/www 的二维码/验证码 PNG（免登录 /local 暴露凭据）。"""
+    www_dir = os.path.join(config_dir, "www")
+    for name in ("zhiji_bind_qr.png", "zhiji_captcha.png"):
+        try:
+            os.remove(os.path.join(www_dir, name))
+        except (FileNotFoundError, OSError):
+            pass
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Set up the zhiji_im domain once: register view + admin-only service."""
+    # 清理旧版遗留的免登录图片（含 deviceId 凭据）
+    await hass.async_add_executor_job(_remove_legacy_www_images, hass.config.config_dir)
+    # 验证码图片鉴权 view（验证码只存内存，经签名 URL 访问）
+    hass.http.register_view(ZhijiCaptchaView)
+
+    async def handle_send_command(call):
+        vin = call.data["vin"].strip().upper()
+        # 在所有已加载条目中按 VIN 找目标车（多车条目 + 多条目都支持）
+        target = None
+        for entry_store in list(hass.data.get(DOMAIN, {}).values()):
+            if not isinstance(entry_store, dict):
+                continue
+            if entry_store.get("vin", "").upper() == vin:
+                target = entry_store
+                break
+            for vstore in (entry_store.get("vehicles") or {}).values():
+                if (vstore.get("vin") or "").upper() == vin:
+                    target = vstore
+                    break
+            if target:
+                break
+        if target is None:
+            raise HomeAssistantError(f"找不到 VIN 为 {vin} 的车辆（或该集成尚未加载）")
+        client = target["client"]
+        data = await hass.async_add_executor_job(
+            lambda: client.control(
+                vin,
+                call.data["command_type"],
+                call.data["value"],
+                use_control3=call.data["use_control3"],
+                wake_first=call.data["wake_first"],
+                operate_device=call.data["operate_device"],
+            )
+        )
+        target["last_control"] = {
+            "command": call.data["command_type"],
+            "value": call.data["value"],
+            **data,
+        }
+        coordinator = target.get("coordinator")
+        if coordinator:
+            await coordinator.async_request_refresh()
+
+    # 任意用户都能转发任意指令到车太危险：限定管理员，且只注册一次（不随条目卸载）。
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_SEND_COMMAND, handle_send_command, SEND_COMMAND_SCHEMA
+    )
+    return True
 
 
 def _cleanup_orphan_tmp_devices(hass: HomeAssistant, token: str) -> None:
@@ -572,28 +644,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await cleanup_removed_proxies(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def handle_send_command(call):
-        data = await hass.async_add_executor_job(
-            lambda: client.control(
-                vin,
-                call.data["command_type"],
-                call.data["value"],
-                use_control3=call.data["use_control3"],
-                wake_first=call.data["wake_first"],
-                operate_device=call.data["operate_device"],
-            )
-        )
-        store["last_control"] = {
-            "command": call.data["command_type"],
-            "value": call.data["value"],
-            **data,
-        }
-        await coordinator.async_request_refresh()
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_SEND_COMMAND, handle_send_command, schema=SEND_COMMAND_SCHEMA
-    )
-
+    # send_command 已移到 async_setup 全局注册（admin-only，按 VIN 选车），此处不再注册。
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -617,5 +668,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 await store["link"].async_stop()
             if store.get("push"):
                 await store["push"].stop()
-        hass.services.async_remove(DOMAIN, SERVICE_SEND_COMMAND)
+    # send_command 在 async_setup 全局注册，不随单个条目卸载而移除。
     return unload_ok

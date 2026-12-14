@@ -1024,26 +1024,22 @@ class ImLink:
         return ok
 
     async def async_ac_set_auto(self, zone: str, on: bool) -> bool:
-        pos = "09" if zone == "rear" else "0"
+        # 仅后排 AUTO 有真车实测（走 acPowerStatus）；前排 setAUTOStatus 无样本、
+        # 车端可能静默忽略，已按 HACS 审核意见移除前排 AUTO，不再下发该命令。
+        if zone != "rear":
+            _LOGGER.debug("前排 AUTO 已移除（无实测样本），忽略 zone=%s", zone)
+            return False
+        pos = "09"
         val = "on" if on else "off"
-        if zone == "rear":
-            # 后排 AUTO 开关实测（2026-12-07 手机 cockpitbuddy 抓包）走 acPowerStatus，
-            # 不是 setAUTOStatus（后者车端静默接受但不生效）。关→风量变 0，开→风量变 Auto。
-            fn = "acPowerStatus"
-        else:
-            # 前排 AUTO 无实测样本，保留原 setAUTOStatus
-            fn = "setAUTOStatus"
+        # 关→风量变 0，开→风量变 Auto（2026-12-07 抓包实测）
         ok = await self._send_mqtt(
-            fn,
+            "acPowerStatus",
             "aircondition",
             {"method": "POST", "value": val, "position": pos},
             probe={"fn": "getAUTOStatus", "pos": pos},
         )
         if ok:
             self.ac[zone]["auto"] = on
-            if zone != "rear":
-                self.ac["left"]["auto"] = on
-                self.ac["right"]["auto"] = on
             self._notify()
         return ok
 

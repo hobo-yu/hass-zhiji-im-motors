@@ -10,9 +10,10 @@
       },
       "bind_wait": {
         "title": "等待在智己汽車 App 內掃碼確認",
-        "description": "![智己綁定 QR Code]({qr_url})\n\n開啟**智己汽車 App**，掃描上方 QR Code 並在 App 裡點確認。綁定碼：`{code}`（有效 {duration} 秒）。\n\n如果圖片沒有顯示，可將下方連結複製到手機瀏覽器開啟：\n\n```\n{bind_url}\n```\n\n**掃碼後 App 裡顯示的裝置名**：首次新增是 `HomeAssistant`；重新認證時是 `HA-TmpBind`（臨時裝置），這是正常的——驗證通過後整合會自動刪掉臨時裝置，並把原本的 `HomeAssistant` 重新綁上。\n\n**在 App 裡確認完成後**，再點擊下方「提交」。\n\n**想換一種認證方式？勾選下面的「返回上一步」，再點「提交」。**",
+        "description": "開啟**智己汽車 App**，掃上方表單顯示的 QR Code 並在 App 裡點確認。綁定碼：`{code}`（有效 {duration} 秒）。\n\n如果 QR Code 沒顯示，把下面的連結複製到手機瀏覽器開啟：\n\n```\n{bind_url}\n```\n\n**掃碼後 App 裡顯示的裝置名**：首次新增是 `HomeAssistant`；重新認證時是 `HA-TmpBind`（臨時裝置），這是正常的——驗證通過後整合會自動刪掉臨時裝置，並把原本的 `HomeAssistant` 重新綁上。\n\n**在 App 裡確認完成後**，再點擊下方「提交」。\n\n**想換一種認證方式？勾選下面的「返回上一步」，再點「提交」。**",
         "data": {
-          "go_back": "← 返回上一步，換一種認證方式"
+          "go_back": "← 返回上一步，換一種認證方式",
+          "qr_code": "在智己汽車 App 內掃這個 QR Code"
         }
       },
       "bind_vin": {
@@ -25,7 +26,7 @@
       },
       "token": {
         "title": "手動填寫 Token",
-        "description": "貼上抓包取得的 accessToken（智己汽車 App 或其他通道均可）。帳號資訊將依 token 自動取得，無需手動填寫。",
+        "description": "存取 Token（密碼框輸入；留空表示沿用已儲存的 Token）",
         "data": {
           "token": "AccessToken",
           "vin": "VIN 車架號",
@@ -110,7 +111,7 @@
         "title": "更新設定",
         "description": "第一步：先選擇要接入的 ESPHome 裝置（如充電口小門控制器），下一步再選實體並重新命名。不選裝置則不接入 ESPHome（已建立的代理會被清理）。",
         "data": {
-          "token": "AccessToken（token 失效時在此更新）",
+          "token": "存取 Token（密碼框；留空表示沿用目前的 Token）",
           "scan_interval": "狀態輪詢間隔（秒）",
           "esphome_devices": "ESPHome 裝置（可多選）",
           "mqtt_hosts": "车机 MQTT IP（用空格或逗号分隔，可填多个；留空=内置兜底）"

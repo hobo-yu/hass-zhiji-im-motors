@@ -109,7 +109,7 @@ The options flow can bridge entities from an ESPHome device (for example a DIY c
 
 ## Services
 
-`zhiji_im.send_command` sends a vehicle command directly. See Developer tools → Services for the parameters.
+`zhiji_im.send_command` sends a vehicle command directly. It is restricted to **admin users** and requires a `vin` parameter to select the target car (a config entry can manage several vehicles). See Developer tools → Services for the full parameter list.
 
 ## Known limitations
 

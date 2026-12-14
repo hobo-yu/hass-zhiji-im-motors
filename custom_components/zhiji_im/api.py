@@ -47,6 +47,14 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _mask_credential(value: object) -> str:
+    """脱敏凭据类标识（deviceId 可当凭据用，日志里不能出现完整值）。"""
+    text = str(value or "")
+    if len(text) <= 8:
+        return "***"
+    return f"{text[:4]}…{text[-4:]}"
+
+
 def encode_sign(s: str) -> str:
     return (
         urllib.parse.quote(s, safe="")
@@ -247,7 +255,7 @@ class IMCloudClient:
             # 验证：authentication 能换回 token 即说明 deviceId 已注册
             token = self.renew_token()
             ok = bool(token)
-            _LOGGER.info("self_bind: deviceId=%s 绑定%s", self.device_id, "成功" if ok else "未生效")
+            _LOGGER.info("self_bind: deviceId=%s 绑定%s", _mask_credential(self.device_id), "成功" if ok else "未生效")
             return ok
         except IMCloudError as e:
             _LOGGER.warning("self_bind 失败: %s", e)

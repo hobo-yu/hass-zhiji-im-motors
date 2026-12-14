@@ -104,7 +104,7 @@ class ZhijiNumberBase(CoordinatorEntity, NumberEntity):
             except Exception as e:
                 _LOGGER.error("%s 指令失败: %s", self._attr_name, e)
                 self._optimistic = None
-                self.async_write_ha_state()
+                self.schedule_update_ha_state()
                 return
             self._hass_data["last_control"] = {"command": ctype, "value": value, **r}
             self.schedule_update_ha_state()
@@ -127,11 +127,16 @@ class ChargingLimitNumber(ZhijiNumberBase):
 
     @property
     def native_value(self) -> float | None:
-        if self._optimistic is not None:
-            return self._optimistic
         ic = ((self.coordinator.data or {}).get("category") or {}).get("imcuCharge") or {}
         v = ic.get("imcuChrgTrgtSOCDspCmd")
-        return float(v) if v is not None else None
+        real = float(v) if v is not None else None
+        if self._optimistic is not None:
+            # 车端已确认一致 → 清除乐观值，恢复跟随车况
+            if real is not None and real == self._optimistic:
+                self._optimistic = None
+            else:
+                return self._optimistic
+        return real
 
     async def async_set_native_value(self, value: float) -> None:
         pct = int(value)

@@ -16,6 +16,19 @@ send_command:
       example: "2:30:25"
       selector:
         text:
+    vin:
+      name: 目标车辆 VIN
+      description: 多车条目下必须指定发往哪辆车（17 位 VIN）
+      required: true
+      example: "LSJAAAAAAAAAAAAAA"
+      selector:
+        text:
+    device:
+      name: 设备标识（可选）
+      description: 已配置时的设备别名；仅作记录，实际通道由 operate_device 决定
+      required: false
+      selector:
+        text:
     use_control3:
       name: 走 control3 通道
       description: true=新通道(control3)，false=旧通道(v3 control)

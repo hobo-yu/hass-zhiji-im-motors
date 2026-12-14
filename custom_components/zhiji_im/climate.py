@@ -57,18 +57,20 @@ ZONES = {
         "name": "空调·左（主驾）",
         "pos": "0",
         "dual": True,
-        "modes": [HVACMode.OFF, HVACMode.COOL, HVACMode.AUTO],
+        # 前排 AUTO(setAUTOStatus) 无真车实测样本，车端可能静默忽略；先移除该模式。
+        "modes": [HVACMode.OFF, HVACMode.COOL],
     },
     "right": {
         "name": "空调·右（副驾）",
         "pos": "1",
         "dual": False,
-        "modes": [HVACMode.OFF, HVACMode.COOL, HVACMode.AUTO],
+        "modes": [HVACMode.OFF, HVACMode.COOL],
     },
     "rear": {
         "name": "空调·后排",
         "pos": "09",
         "dual": False,
+        # 后排 AUTO 走 acPowerStatus，已真车实测，保留。
         "modes": [HVACMode.OFF, HVACMode.AUTO],
     },
 }
@@ -242,7 +244,8 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
                 return HVACMode.AUTO if st.get("auto") else HVACMode.OFF
             if self._link.ac_power is False:
                 return HVACMode.OFF
-            return HVACMode.AUTO if st.get("auto") else HVACMode.COOL
+            # 前排不再暴露 AUTO：只按开机状态返回 COOL/OFF
+            return HVACMode.COOL
         on = (self._cloud_ac.get("acOnOffDspCmd") or 0) == 1
         return HVACMode.COOL if on else HVACMode.OFF
 
@@ -381,9 +384,10 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
                     raise HomeAssistantError("关闭空调失败（MQTT 与云端均不可用）")
             self._set_optimistic(hvac="off")
         elif hvac_mode == HVACMode.AUTO:
-            if self._zone != "rear" and self._link.ac_power is False:
-                await self._link.async_ac_set_power(True, self.target_temperature)
-            ok = await self._link.async_ac_set_auto(self._zone, True)
+            # 仅后排支持 AUTO（acPowerStatus，已实测）；前排已移除该模式
+            if self._zone != "rear":
+                raise HomeAssistantError("前排空调不支持 AUTO 模式")
+            ok = await self._link.async_ac_set_auto("rear", True)
             if not ok:
                 raise HomeAssistantError("开启 AUTO 失败")
             self._set_optimistic(hvac="auto")
@@ -392,7 +396,7 @@ class ZoneClimate(CoordinatorEntity, ClimateEntity):
                 ok = await self._link.async_ac_set_power(True, self.target_temperature)
                 if not ok:
                     raise HomeAssistantError("开启空调失败（MQTT 与云端均不可用）")
-            await self._link.async_ac_set_auto(self._zone, False)
+            # 前排不再发未实测的 setAUTOStatus；后排无 COOL 模式，不走到这里
             self._set_optimistic(hvac="cool")
         self.async_write_ha_state()
 
@@ -494,10 +498,16 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def hvac_mode(self) -> HVACMode:
-        if "hvac" in self._optimistic:
-            return HVACMode(self._optimistic["hvac"])
         power = self._fridge.get("fridgePowerActrSts")
-        return HVACMode.COOL if power == 1 else HVACMode.OFF
+        real = HVACMode.COOL if power == 1 else HVACMode.OFF
+        if "hvac" in self._optimistic:
+            opt = HVACMode(self._optimistic["hvac"])
+            # 车端已上报一致状态 → 清掉乐观值，恢复跟随车况
+            if power is not None and opt == real:
+                self._optimistic.pop("hvac", None)
+            else:
+                return opt
+        return real
 
     @property
     def current_temperature(self) -> float | None:
@@ -505,9 +515,14 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def target_temperature(self) -> float | None:
+        real = self._fridge.get("fridgeSetTempActrSts")
         if "temp" in self._optimistic:
-            return self._optimistic["temp"]
-        return self._fridge.get("fridgeSetTempActrSts")
+            opt = self._optimistic["temp"]
+            if real is not None and float(real) == float(opt):
+                self._optimistic.pop("temp", None)  # 车端已确认
+            else:
+                return opt
+        return real
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -540,7 +555,7 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
             except Exception as e:  # noqa: BLE001
                 _LOGGER.error("冰箱指令失败: %s", e)
                 self._optimistic.clear()
-                self.async_write_ha_state()
+                self.schedule_update_ha_state()
                 return
             self._hass_data["last_control"] = {
                 "command": "RMT_FRIDGE",
@@ -554,7 +569,9 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         self._require_power_off()
-        temp = int(self.target_temperature or 8)
+        # 0 度是合法设定值，不能用 `or 8` 兜底；仅字段真正缺失时才用默认。
+        current = self.target_temperature
+        temp = int(current) if current is not None else 8
         if hvac_mode == HVACMode.OFF:
             self._send(False, temp, {"hvac": "off"})
         else:

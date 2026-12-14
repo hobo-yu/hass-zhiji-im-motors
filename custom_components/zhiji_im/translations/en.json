@@ -10,9 +10,10 @@
       },
       "bind_wait": {
         "title": "Waiting for QR scan in the IM Motors app",
-        "description": "![IM Motors binding QR code]({qr_url})\n\nOpen the **IM Motors app**, scan the QR code above and confirm in the app. Binding code: `{code}` (valid for {duration} seconds).\n\nIf the image does not appear, copy the link below into your phone browser:\n\n```\n{bind_url}\n```\n\n**Device name you will see in the app**: `HomeAssistant` on first setup, or `HA-TmpBind` (a temporary device) during re-authentication. That is expected — after verification the integration deletes the temporary device and rebinds your original `HomeAssistant`.\n\n**After confirming in the app**, click Submit below.\n\n**Want a different sign-in method? Tick “Go back” below, then click Submit.**",
+        "description": "Open the **IM Motors app**, scan the QR code shown in the form above and confirm in the app. Binding code: `{code}` (valid for {duration} seconds).\n\nIf the QR code does not render, copy the link below into your phone browser:\n\n```\n{bind_url}\n```\n\n**Device name you will see in the app**: `HomeAssistant` on first setup, or `HA-TmpBind` (a temporary device) during re-authentication. That is expected — after verification the integration deletes the temporary device and rebinds your original `HomeAssistant`.\n\n**After confirming in the app**, click Submit below.\n\n**Want a different sign-in method? Tick “Go back” below, then click Submit.**",
         "data": {
-          "go_back": "← Go back and choose another sign-in method"
+          "go_back": "← Go back and choose another sign-in method",
+          "qr_code": "Scan this QR code in the IM Motors app"
         }
       },
       "bind_vin": {
@@ -25,7 +26,7 @@
       },
       "token": {
         "title": "Enter a token manually",
-        "description": "Paste the accessToken captured from network traffic (IM Motors app or other channel). Account information is read from the token automatically — no manual input required.",
+        "description": "Access token (entered as a password; leave blank to keep the saved one)",
         "data": {
           "token": "Access token",
           "vin": "VIN",
@@ -110,7 +111,7 @@
         "title": "Update configuration",
         "description": "Step 1: choose the ESPHome devices to bridge (e.g. the charge-port door controller); the next steps let you pick entities and rename them. If none is selected, ESPHome is not bridged (previously created proxies will be removed).",
         "data": {
-          "token": "Access token (update here when it expires)",
+          "token": "Access token (password; leave blank to keep the current one)",
           "scan_interval": "Polling interval (seconds)",
           "esphome_devices": "ESPHome devices (multi-select)",
           "mqtt_hosts": "Head unit MQTT IPs (separate with spaces or commas; empty = built-in defaults)"

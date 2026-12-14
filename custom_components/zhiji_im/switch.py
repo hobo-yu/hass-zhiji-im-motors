@@ -13,7 +13,6 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.device_registry import DeviceInfo  # noqa: F401 (已在上文导入)
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -38,6 +37,24 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _int_or_none(value):
+    """把车端时段字段转成 int；缺失/非数字返回 None（不能用 0 兜底）。"""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_clock(hour, minute) -> str:
+    """安全格式化 HH:MM，字段缺失时返回 --:--（绝不把 '?' 交给 :02d）。"""
+    h, m = _int_or_none(hour), _int_or_none(minute)
+    if h is None or m is None:
+        return "--:--"
+    return f"{h:02d}:{m:02d}"
 
 
 async def async_setup_entry(hass, entry, async_add):
@@ -117,7 +134,7 @@ class ZhijiSentrySwitch(CoordinatorEntity, SwitchEntity):
             )
         except Exception as e:
             _LOGGER.error("哨兵指令失败: %s", e)
-            r = {"result": {"resultCode": "ERR", "message": str(e)}, "pending": False}
+            raise HomeAssistantError(f"哨兵模式指令失败: {e}") from e
         self._hass_data["last_control"] = {"command": "SENTRY", "value": 1 if on else 2, **r}
         # 哨兵开启慢（最长 1 分多钟）：加密刷新（5s 间隔连续 3 次）
         for _ in range(3):
@@ -154,27 +171,47 @@ class BookingChargingSwitch(CoordinatorEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        if self._optimistic is not None:
-            return self._optimistic
         v = self._charge.get("imcuReserCtrlDspCmd")
-        return None if v is None else v == 1
+        real = None if v is None else v == 1
+        if self._optimistic is not None:
+            # 车端已上报一致状态 → 清除乐观值，恢复跟随车况
+            if real is not None and real == self._optimistic:
+                self._optimistic = None
+            else:
+                return self._optimistic
+        return real
 
     @property
     def extra_state_attributes(self) -> dict:
         c = self._charge
         last = self._hass_data.get("last_control") or {}
         return {
-            "预约开始": f"{c.get('imcuReserStHourDspCmd', '?')}:{c.get('imcuReserStMinuteDspCmd', '?'):02d}",
-            "预约结束": f"{c.get('imcuReserSpHourDspCmd', '?')}:{c.get('imcuReserSpMinuteDspCmd', '?'):02d}",
+            "预约开始": _fmt_clock(
+                c.get("imcuReserStHourDspCmd"), c.get("imcuReserStMinuteDspCmd")
+            ),
+            "预约结束": _fmt_clock(
+                c.get("imcuReserSpHourDspCmd"), c.get("imcuReserSpMinuteDspCmd")
+            ),
             "最近指令结果": str((last.get("result") or {}).get("resultCode") or ""),
         }
 
     def _send(self, on: bool) -> None:
         c = self._charge
-        sh = int(c.get("imcuReserStHourDspCmd") or 22)
-        sm = int(c.get("imcuReserStMinuteDspCmd") or 0)
-        eh = int(c.get("imcuReserSpHourDspCmd") or 6)
-        em = int(c.get("imcuReserSpMinuteDspCmd") or 0)
+        fields = (
+            _int_or_none(c.get("imcuReserStHourDspCmd")),
+            _int_or_none(c.get("imcuReserStMinuteDspCmd")),
+            _int_or_none(c.get("imcuReserSpHourDspCmd")),
+            _int_or_none(c.get("imcuReserSpMinuteDspCmd")),
+        )
+        # 任一字段未读到就拒绝写：默认 22/6 或把 0 点当缺值都会写错预约时段。
+        if any(v is None or not (0 <= v <= 59) for v in fields[1::2]) or any(
+            v is None or not (0 <= v <= 23) for v in fields[0::2]
+        ):
+            raise HomeAssistantError(
+                "车端未上报完整的预约时段（开始/结束的时或分缺失），为免写错时间已取消；"
+                "请先在车机或 App 里设置一次预约时间后重试。"
+            )
+        sh, sm, eh, em = fields
         tpl = BOOKING_VALUE_ON if on else BOOKING_VALUE_OFF
         value = tpl.format(sh=sh, sm=sm, eh=eh, em=em)
 
@@ -189,7 +226,7 @@ class BookingChargingSwitch(CoordinatorEntity, SwitchEntity):
                 except Exception as e:
                     _LOGGER.error("预约充电指令失败: %s", e)
                     self._optimistic = None
-                    self.async_write_ha_state()
+                    self.schedule_update_ha_state()
                     return
                 rc = str((r.get("result") or {}).get("resultCode") or "")
                 if rc in ("200", "0"):
@@ -388,9 +425,11 @@ class FridgeSwitch(ZhijiControlSwitchBase):
             )
         cmd, tpl = FRIDGE_ON if on else FRIDGE_OFF
         if on:
-            temp = self._fridge.get("fridgeSetTempActrSts") or 8
+            # 0 度是合法设定值，不能用 `or 8` 兜底把它改写成 8 度
+            raw_temp = _int_or_none(self._fridge.get("fridgeSetTempActrSts"))
+            temp = raw_temp if raw_temp is not None else 8
             duration = self._hass_data.get("fridge_duration") or 12.0
-            value = tpl.format(temp=int(temp), duration=duration)
+            value = tpl.format(temp=temp, duration=duration)
         else:
             value = tpl  # "2:8:12.0"
 
@@ -565,10 +604,11 @@ class WindowSwitch(ZhijiControlSwitchBase):
         self._close_timer_cancel = async_call_later(
             self.hass,
             WINDOW_CLOSE_TRAVEL_SECONDS,
-            lambda _: self._close_window_finished(),
+            self._close_window_finished,
         )
         self.async_write_ha_state()
 
+    @callback
     def _close_window_finished(self, *args) -> None:
         """行程窗口结束：回读真实开度（若车窗没关上会及时纠正显示）。"""
         self._close_timer_cancel = None

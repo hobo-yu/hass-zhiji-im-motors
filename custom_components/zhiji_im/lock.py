@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.lock import LockEntity
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -72,6 +73,11 @@ class ZhijiLock(CoordinatorEntity, LockEntity):
             )
         except Exception as e:
             _LOGGER.error("锁控指令失败: %s", e)
-            r = {"result": {"resultCode": "ERR", "message": str(e)}, "pending": False}
+            raise HomeAssistantError(f"锁控指令失败: {e}") from e
         self._hass_data["last_control"] = {"command": cmd, "value": value, **r}
+        rc = str((r.get("result") or {}).get("resultCode") or "")
+        if not r.get("pending") and rc not in ("200", "0"):
+            raise HomeAssistantError(
+                f"锁控指令被拒绝({rc})：{(r.get('result') or {}).get('message')}"
+            )
         await self.coordinator.async_request_refresh()

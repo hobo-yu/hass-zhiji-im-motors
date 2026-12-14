@@ -2,6 +2,19 @@
 
 Local development uses four-part versions `X.Y.Z.N` (e.g. `1.0.1.3`): the first three parts form the release version, the last part counts local iterations. Publishing drops the fourth part and bumps the third (`1.0.1.N` → `1.0.2`), so a single release may bundle several local iterations.
 
+## v1.0.6 (2026-12-15)
+
+### Security / Fixed
+
+- **Full-review findings from HACS (frenck).** Security hardening:
+  - The binding QR code is no longer written to `/config/www` as a PNG. That folder is served at `/local/` without login, and the QR contained the permanent `deviceId` used by `renew_token()` to mint fresh access tokens — anyone who could reach HA could read it and take over the car account. It is now rendered inline with Home Assistant's `QrCodeSelector` (no file on disk), and `segno` is no longer needed. The SMS captcha image is likewise kept only in memory and served through a signed, authenticated HTTP view (`async_sign_path` + `HomeAssistantView`); legacy `zhiji_bind_qr.png` / `zhiji_captcha.png` files in `www` are deleted on setup.
+  - Full `deviceId` values are masked in logs (`api.py`, `config_flow.py`) since they act as credentials.
+  - Access-token fields now use `TextSelector(type=PASSWORD)` and are never pre-filled; the options form keeps the saved token when left blank.
+  - The `send_command` service is now registered once in `async_setup` via `async_register_admin_service` (admin-only) and requires a `vin` so a multi-vehicle setup cannot send commands to the wrong car or lose the service when one entry unloads.
+- **Corrected 0-o'clock / missing-value handling.** Scheduled-charging times and fridge temperature used `or 22` / `or 6` / `or 8`, so a legitimate 0 (midnight or 0 °C) or a missing reading was silently replaced by a default and written to the car. The fields are now parsed with explicit `None` checks; when a time is missing the write is refused instead of guessing. Changing a booking time no longer force-enables scheduled charging — the current on/off state is preserved. Scheduled-charging and fridge climate estimates (`?` formatted with `:02d`) no longer raise on missing minutes. Local iteration `1.0.5.2`.
+- **State updates from executor threads fixed.** `async_write_ha_state()` calls running in executor jobs (switch/number/climate) now use the thread-safe `schedule_update_ha_state()`, and the window-close timer callback is a proper `@callback`. Failed lock/unlock and sentry commands now raise `HomeAssistantError` instead of logging and returning success. Optimistic states for the booking switch/times, charge limit and fridge climate are cleared once the car confirms the new state, so the entities follow the vehicle again.
+- **Removed two unverified features per review.** The OTA upgrade button (installs car firmware immediately; `version` vs `otaVersion` target-version semantics could not be confirmed on a car) and the front-row AUTO climate modes (`setAUTOStatus` had no verified sample and may be silently ignored) have been removed. Rear AUTO (verified via `acPowerStatus`) is unchanged.
+
 ## v1.0.5 (2026-12-14)
 
 ### Fixed
