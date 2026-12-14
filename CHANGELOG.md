@@ -2,6 +2,12 @@
 
 Local development uses four-part versions `X.Y.Z.N` (e.g. `1.0.1.3`): the first three parts form the release version, the last part counts local iterations. Publishing drops the fourth part and bumps the third (`1.0.1.N` → `1.0.2`), so a single release may bundle several local iterations.
 
+## v1.0.5 (2026-12-14)
+
+### Fixed
+
+- **Removed blocking file I/O from the config flow** (HACS review feedback). The phone-login captcha PNG was written with a plain `open()` inside `async_step_phone_captcha`, and the binding QR code was written synchronously via `segno.save()` in `_qr_placeholders`; both could also fail when the `www` directory was missing. Both writes are now factored into sync helpers (`_write_png_to_www` / `_write_bind_qr`, including on-demand creation of the `www` directory) and run through `await hass.async_add_executor_job(...)` so they no longer block the event loop. `_qr_placeholders` and `_bind_wait_form` are now async and all 8 call sites await them; the output paths, filenames and `/local/...` URLs are unchanged, so behavior is equivalent. Local iteration `1.0.4.2`.
+
 ## v1.0.4 (2026-12-11)
 
 ### Fixed

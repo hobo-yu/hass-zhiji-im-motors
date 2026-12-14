@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import secrets as _secrets
 import socket
 import time
@@ -37,6 +38,28 @@ from .const import (
 from .proxy import PROXY_DOMAINS, normalize_esphome_entities
 
 _LOGGER = logging.getLogger(__name__)
+
+
+# ---------- 同步文件 I/O（供 executor 调用，勿在事件循环里直接执行）----------
+def _write_png_to_www(config_dir: str, filename: str, png: bytes) -> str:
+    """在 executor 线程中把 PNG 写入 /config/www（缺失则创建目录），返回 /local URL。"""
+    www_dir = os.path.join(config_dir, "www")
+    os.makedirs(www_dir, exist_ok=True)
+    path = os.path.join(www_dir, filename)
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return f"/local/{filename}?v={_secrets.token_hex(4)}"
+
+
+def _write_bind_qr(config_dir: str, url: str) -> str:
+    """在 executor 线程中生成绑定二维码 PNG（www 目录缺失则创建），返回 /local URL。"""
+    import segno
+
+    www_dir = os.path.join(config_dir, "www")
+    os.makedirs(www_dir, exist_ok=True)
+    path = os.path.join(www_dir, "zhiji_bind_qr.png")
+    segno.make(url, error="m").save(path, scale=6, border=2)
+    return f"/local/zhiji_bind_qr.png?v={_secrets.token_hex(4)}"
 
 MODE_BIND = "watch_bind"
 MODE_TOKEN = "manual_token"
@@ -373,16 +396,14 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return data
 
-    def _qr_placeholders(self) -> dict:
+    async def _qr_placeholders(self) -> dict:
         """把绑定链接生成二维码 PNG 写到 /local，供配置弹窗直接展示。"""
         qr_url = ""
         try:
-            import segno
-
-            path = self.hass.config.path("www", "zhiji_bind_qr.png")
-            segno.make(self._bind_url, error="m").save(path, scale=6, border=2)
-            # 相对路径：跟随手机当前访问的 HA 地址（外网 ha3 / 局域网均可）
-            qr_url = f"/local/zhiji_bind_qr.png?v={_secrets.token_hex(4)}"
+            # 写盘放到 executor，避免阻塞事件循环；相对路径跟随手机当前访问的 HA 地址
+            qr_url = await self.hass.async_add_executor_job(
+                _write_bind_qr, self.hass.config.config_dir, self._bind_url
+            )
         except Exception:
             _LOGGER.debug("生成绑定二维码失败", exc_info=True)
         return {
@@ -465,7 +486,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_bind_start(self, user_input=None) -> FlowResult:
         # 已有会话且绑定码仍新鲜时复用，避免重复申请把正在扫的码作废
         if self._client is not None and self._bind_code and time.monotonic() - self._bind_created_at < 150:
-            return self._bind_wait_form(180)
+            return await self._bind_wait_form(180)
         if self._reauth_entry is not None:
             # reauth 扫码：用全新临时 deviceId 承接扫码账号，绝不碰老 deviceId。
             # 老 ID 可能被错误账号扫走，故先用临时 ID 拿 token+账号，校验通过后再
@@ -505,18 +526,17 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     }
                 ),
             )
-        return self._bind_wait_form(int(data.get("effectiveDuration") or 180))
+        return await self._bind_wait_form(int(data.get("effectiveDuration") or 180))
 
-    def _bind_wait_form(self, duration: int, errors: dict | None = None, refresh: bool = False):
-        if refresh:
-            self._qr_placeholders()
+    async def _bind_wait_form(self, duration: int, errors: dict | None = None, refresh: bool = False):
+        qr = await self._qr_placeholders()
         return self.async_show_form(
             step_id="bind_wait",
             errors=errors or {},
             # 等待页也要能退出：勾「返回」再提交即回到方式选择页（旧码作废）
             data_schema=vol.Schema(self._back_field()),
             description_placeholders={
-                **self._qr_placeholders(),
+                **qr,
                 "duration": str(duration),
             },
         )
@@ -526,10 +546,10 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         try:
             data = await self.hass.async_add_executor_job(self._issue_bind)
             duration = int(data.get("effectiveDuration") or 180)
-            return self._bind_wait_form(duration, errors={"base": "code_refreshed"})
+            return await self._bind_wait_form(duration, errors={"base": "code_refreshed"})
         except Exception:
             _LOGGER.debug("刷新绑定码失败", exc_info=True)
-            return self._bind_wait_form(180, errors={"base": "waiting"})
+            return await self._bind_wait_form(180, errors={"base": "waiting"})
 
     async def async_step_bind_wait(self, user_input=None) -> FlowResult:
         age = time.monotonic() - self._bind_created_at if self._bind_created_at else 10**9
@@ -539,7 +559,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is None:
             if age >= 150:
                 return await self._refresh_or_wait()
-            return self._bind_wait_form(180)
+            return await self._bind_wait_form(180)
 
         # 用户勾了「返回」：丢弃本次绑定码，回到方式选择页
         if user_input.get("go_back"):
@@ -558,7 +578,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # 仍在等待用户在 App 里确认
             if age >= 150:
                 return await self._refresh_or_wait()
-            return self._bind_wait_form(180, errors={"base": "waiting"})
+            return await self._bind_wait_form(180, errors={"base": "waiting"})
 
         try:
             r = await self.hass.async_add_executor_job(
@@ -583,7 +603,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.hass.async_add_executor_job(
                     self._cleanup_tmp_device, new_token, True
                 )
-                return self._bind_wait_form(180, errors={"base": "account_mismatch"})
+                return await self._bind_wait_form(180, errors={"base": "account_mismatch"})
             # 账号对：用新 token + 老 deviceId 重绑（让老 ID 恢复续期能力），
             # 再删临时 ID，最后原地更新（device_id/vin 全部保留，实体 ID 不变）。
             rebound = await self.hass.async_add_executor_job(
@@ -593,7 +613,7 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.hass.async_add_executor_job(
                     self._cleanup_tmp_device, new_token
                 )
-                return self._bind_wait_form(180, errors={"base": "rebind_failed"})
+                return await self._bind_wait_form(180, errors={"base": "rebind_failed"})
             await self.hass.async_add_executor_job(
                 self._cleanup_tmp_device, new_token
             )
@@ -686,16 +706,18 @@ class ZhijiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 except Exception as e:
                     _LOGGER.debug("带验证码发短信失败: %s", e)
                     errors["base"] = "sms_send_failed"
-        # 把 PNG 写到 /local 供表单直接展示
+        # 把 PNG 写到 /local 供表单直接展示（写盘放到 executor，避免阻塞事件循环）
         img_url = ""
         try:
             import base64 as _b64
 
             png = _b64.b64decode(self._captcha_png or "")
-            path = self.hass.config.path("www", "zhiji_captcha.png")
-            with open(path, "wb") as fh:
-                fh.write(png)
-            img_url = f"/local/zhiji_captcha.png?v={_secrets.token_hex(4)}"
+            img_url = await self.hass.async_add_executor_job(
+                _write_png_to_www,
+                self.hass.config.config_dir,
+                "zhiji_captcha.png",
+                png,
+            )
         except Exception as e:
             _LOGGER.debug("写验证码图片失败: %s", e)
         return self.async_show_form(
